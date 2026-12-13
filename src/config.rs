@@ -99,15 +99,16 @@ impl SupabaseConfig {
 }
 
 /// Clave usada por el backend Rust para writes (insert/update/delete).
-/// Retorna el service role key si existe, sino el anon key (fallback legado).
-pub fn get_supabase_service_key() -> String {
+/// Retorna el service role key si está configurada y válida.
+/// Fallo cerrado: sin service_role_key (vacía o placeholder `TU_*`) devuelve Err.
+/// No hay fallback a anon key (la anon key no tiene permisos de escritura).
+pub fn get_supabase_service_key() -> anyhow::Result<String> {
     let cfg = load_config();
-    if !cfg.supabase.service_role_key.is_empty() {
-        cfg.supabase.service_role_key
-    } else {
-        // fallback: usar anon key si no hay service role configurado
-        cfg.supabase.key
+    let key = &cfg.supabase.service_role_key;
+    if key.is_empty() || key.contains("TU_") {
+        anyhow::bail!("SUPABASE_SERVICE_ROLE_KEY no configurada (requerida para writes; anon key no permitida)");
     }
+    Ok(key.clone())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -140,7 +141,10 @@ pub struct AppConfig {
     /// Retención Supabase en días (precisión sub-anual, ej: 1277 = 3.5 años). 0 = usar years.
     #[serde(default)]
     pub supabase_retention_days: u32,
-    /// Ultimo timestamp de sync a Supabase (ISO format, UTC). Para sync incremental.
+    /// Cursor de sync incremental a Supabase (UTC ISO ms estricto
+    /// `YYYY-MM-DDTHH:MM:SS.mmmZ`): el filtro es `capturado_en > last_sync`.
+    /// `upload_all` lo hace write-back con `MAX(capturado_en)` tras cada
+    /// upload exitoso (NUNCA now(): solo avanza a estampas reales).
     #[serde(default)]
     pub last_supabase_sync: Option<String>,
     /// Master switch: si es false, la app NO toca Supabase (100% local).

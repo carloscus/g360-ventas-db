@@ -24,12 +24,19 @@ anyhow = "1"
 sha2 = "0.10"
 rust_xlsxwriter = "0.74"
 windows = { version = "0.58", features = ["Win32_Security_Cryptography", "Win32_Foundation"] }
+axum = "0.8.9"
+tray-icon = "0.24"
+muda = "0.19"
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation"] }
+tower-http = { version = "0.6.11", features = ["cors", "limit", "catch-panic"] }
+http = "1"
+subtle = "2"
 
 [profile.dev]
-panic = "abort"
+panic = "unwind"
 
 [profile.release]
-panic = "abort"
+panic = "unwind"
 lto = true
 codegen-units = 1
 

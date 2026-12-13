@@ -216,6 +216,10 @@ pub const CREATE_INDEXES_SQL: &[&str] = &[
         WHERE precio_unitario IS NULL;",
     "CREATE INDEX IF NOT EXISTS idx_venta_precio_fae ON ventas(precio_unitario, cantidad, cantidad_fae) \
         WHERE precio_unitario = 0 AND cantidad = 0 AND cantidad_fae != 0;",
+    // Index para la frescura del snapshot (MAX(capturado_en)) y el gate
+    // incremental (capturado_en IS NULL/'' / > cursor). En DBs existentes ya
+    // estaba bin/agregar_indice_capturado_en.rs; ahora lo crea init_pool.
+    "CREATE INDEX IF NOT EXISTS idx_venta_capturado_en ON ventas(capturado_en);",
 ];
 
 // ─────────────────────────────────────────────────────────────────────────────

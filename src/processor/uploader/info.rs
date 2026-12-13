@@ -2,7 +2,6 @@ use crate::config::{get_supabase_service_key, get_supabase_url, SUPABASE_TABLE};
 use anyhow::{Context, Result};
 use std::time::Duration;
 
-
 pub async fn test_supabase_connection(url: &str, key: &str) -> Result<String> {
     if url.contains("TU_SUPABASE") || key.contains("TU_ANON") {
         return Err(anyhow::anyhow!("Ingrese credenciales validas"));
@@ -164,8 +163,8 @@ pub async fn fetch_supabase_month_counts(
 /// Lectura liviana: 2 seeks con `limit=1` + 1 `count=planned`. Best-effort para documentos.
 pub async fn get_supabase_info() -> Result<SupabaseInfo> {
     let url = get_supabase_url();
-    let key = get_supabase_service_key();
-    if url.contains("TU_SUPABASE") || key.contains("TU_ANON") {
+    let key = get_supabase_service_key()?;
+    if url.contains("TU_SUPABASE") {
         return Err(anyhow::anyhow!("Supabase no configurado"));
     }
     let client = reqwest::Client::builder()
@@ -174,11 +173,16 @@ pub async fn get_supabase_info() -> Result<SupabaseInfo> {
         .build()?;
     let base = format!("{}/rest/v1/{}", url, SUPABASE_TABLE);
     let total_rows = count_supabase_rows(&client, &base, &key).await?;
-    let min_date = fetch_edge_date(&client, &base, &key, "asc").await.unwrap_or_default();
-    let max_date = fetch_edge_date(&client, &base, &key, "desc").await.unwrap_or_default();
+    let min_date = fetch_edge_date(&client, &base, &key, "asc")
+        .await
+        .unwrap_or_default();
+    let max_date = fetch_edge_date(&client, &base, &key, "desc")
+        .await
+        .unwrap_or_default();
     let total_documents = fetch_supabase_documents(&client, &url, &key).await.ok();
-    let (pct_of_500mb, total_bytes) =
-        fetch_storage_pct(&client, &url, &key).await.unwrap_or((0.0, 0));
+    let (pct_of_500mb, total_bytes) = fetch_storage_pct(&client, &url, &key)
+        .await
+        .unwrap_or((0.0, 0));
     Ok(SupabaseInfo {
         min_date,
         max_date,
@@ -214,13 +218,9 @@ pub async fn fetch_storage_pct(
                 .get("pct_of_500mb")
                 .and_then(|x| x.as_f64())
                 .unwrap_or(0.0);
-            let bytes = v
-                .get("total_bytes")
-                .and_then(|x| x.as_i64())
-                .unwrap_or(0);
+            let bytes = v.get("total_bytes").and_then(|x| x.as_i64()).unwrap_or(0);
             Ok((pct, bytes))
         }
         None => Ok((0.0, 0)),
     }
 }
-

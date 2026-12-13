@@ -22,7 +22,11 @@ async fn main() -> Result<()> {
             let p = e.path();
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             let monthly = name.len() == "ventas_YYYY-MM.csv".len();
-            if name.starts_with("ventas_") && name.ends_with(".csv") && !name.contains("-p") && monthly {
+            if name.starts_with("ventas_")
+                && name.ends_with(".csv")
+                && !name.contains("-p")
+                && monthly
+            {
                 files.push(p);
             }
         }
@@ -39,7 +43,16 @@ async fn main() -> Result<()> {
     for (i, csv) in files.iter().enumerate() {
         match g360_db_ventas::processor::parser::parse_export_csv_with_cross(csv, &pool).await {
             Ok(ventas) if !ventas.is_empty() => {
-                match g360_db_ventas::db::writer::insert_ventas(&pool, &ventas, g360_db_ventas::db::writer::ModoInsert::Mes, false).await {
+                let ts = g360_db_ventas::db::writer::stamp_capturado_en(); // estampa por lote (archivo)
+                match g360_db_ventas::db::writer::insert_ventas(
+                    &pool,
+                    &ventas,
+                    g360_db_ventas::db::writer::ModoInsert::Mes,
+                    false,
+                    &ts,
+                )
+                .await
+                {
                     Ok(n) => total += n,
                     Err(e) => error!("insert {}: {}", csv.display(), e),
                 }

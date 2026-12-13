@@ -4,6 +4,7 @@
 - sku_numeric.xlsx: SKU como NUMERO -> re-guardado en Excel (ceros perdidos)
 """
 import os
+
 import openpyxl
 
 fixtures = os.path.join(os.path.dirname(__file__), 'fixtures')

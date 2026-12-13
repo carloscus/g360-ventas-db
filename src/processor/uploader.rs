@@ -10,19 +10,29 @@ pub use purge::*;
 pub use reconcile::*;
 pub use sync::*;
 
-/// Columnas de `ventas` en el orden EXACTO que espera `map_venta_row`.
-const VENTA_SELECT_COLS: &str = "id, id_articulo,original_sku,nom_articulo,id_linea,nom_linea,id_grupo,nom_grupo,\
+/// Columnas de `ventas` en el orden EXACTO que espera `map_venta_row`:
+/// 53 columnas (`id` + 52 campos de `Venta` + `capturado_en` al FINAL).
+/// Debe mantenerse sincronizada posición a posición con los `row.get(N)` de
+/// `map_venta_row`: cualquier desalineo desplaza silenciosamente el valor de
+/// las columnas raw-only (pos 45..51) y deja `capturado_en` (pos 52) fuera de
+/// rango -> `""` -> el upload falla cerrado.
+pub const VENTA_SELECT_COLS: &str =
+    "id, id_articulo,original_sku,nom_articulo,id_linea,nom_linea,id_grupo,nom_grupo,\
 id_tipo,nom_tipo,id_familia,nom_familia,\
 id_cliente,doc_cliente,nom_cliente,tpo_doc,serie_doc,nro_doc,referencia,\
 moneda,cantidad,cantidad_fae,soles,dolares,precio_unitario,anho,mes,fecha_orig,\
 fecha_ref,fecha_venc,cod_sucursal,nom_sucursal,\
 departamento,provincia,distrito,id_vendedor,\
 nom_vendedor,id_pedido,ord_compra,file_source,mes_ref,\
-tipo_operacion,factura_ref_serie,factura_ref_nro,folio_unico";
+tipo_operacion,factura_ref_serie,factura_ref_nro,folio_unico,\
+id_ubigeo,canal_distribucion,nom_condicion_pago,estado_linea,division,fec_cargo,id_guia,\
+capturado_en";
 
 /// Mapea una fila de `ventas` (SELECT con el orden de columnas de `VENTA_SELECT_COLS`)
-/// a `(id, Venta)`. Reutilizable por upload_all y reconcile_supabase.
-fn map_venta_row(row: sqlx::sqlite::SqliteRow) -> (i64, Venta) {
+/// a `(id, Venta, capturado_en)`. La estampa viaja aparte del modelo (es metadata
+/// de lote, no campo de `Venta`): el payload de upload la inyecta explícitamente
+/// en Supabase para que no se aplique su `default now()`.
+pub fn map_venta_row(row: sqlx::sqlite::SqliteRow) -> (i64, Venta, String) {
     use sqlx::Row;
     let v = Venta {
         id_articulo: row.get(1),
@@ -77,6 +87,54 @@ fn map_venta_row(row: sqlx::sqlite::SqliteRow) -> (i64, Venta) {
         fec_cargo: row.try_get(50).unwrap_or_default(),
         id_guia: row.try_get(51).unwrap_or_default(),
     };
-    (row.get(0), v)
+    (row.get(0), v, row.try_get(52).unwrap_or_default())
 }
 
+/// Parsea una estampa `capturado_en` a epoch ms para comparar por el instante
+/// real y NUNCA por orden lexicográfico (ISO ms local `Z` vs `timestamptz`
+/// con offset de PostgREST rompen el orden por string). `None` si el formato
+/// no es reconocible: el llamante decide (reconcile trata como "purgar +
+/// re-subir": self-healing de estampas viejas `default now()`).
+pub fn ts_to_epoch_ms(s: &str) -> Option<i64> {
+    let t = s.trim();
+    if t.is_empty() {
+        return None;
+    }
+    // Estampa del pipeline (A2) o baseline 1970: `YYYY-MM-DDTHH:MM:SS.mmmZ`.
+    if let Ok(dt) = chrono::DateTime::parse_from_str(t, "%Y-%m-%dT%H:%M:%S%.3fZ") {
+        return Some(dt.timestamp_millis());
+    }
+    // PostgREST: RFC3339 con offset (`+00:00`), con o sin fracción.
+    chrono::DateTime::parse_from_rfc3339(t)
+        .ok()
+        .map(|dt| dt.timestamp_millis())
+}
+
+/// Decisión pura del month-aware sync ("purge + re-subida"): true si el
+/// `MAX(capturado_en)` local del mes es estrictamente más nuevo que el de
+/// Supabase, o si Supabase no tiene valor parseable (mes ausente -> re-subir;
+/// formato no reconocido -> self-heal). Comparación por EPOCH, no strings.
+pub fn month_needs_purge(local_max: Option<&str>, supa_max: Option<&str>) -> bool {
+    match (
+        local_max.and_then(ts_to_epoch_ms),
+        supa_max.and_then(ts_to_epoch_ms),
+    ) {
+        (Some(l), Some(s)) => l > s,
+        _ => true,
+    }
+}
+
+/// ¿Debe avanzar el cursor incremental (`last_supabase_sync`) a `new_cursor`?
+/// Solo estrictamente hacia adelante, comparando por EPOCH (un cursor legacy
+/// de segundos no bloquea la estampa sub-segundo correspondiente; y nunca se
+/// escribe valor no parseable a config).
+pub fn should_advance_last_sync(prev: Option<&str>, new_cursor: &str) -> bool {
+    let new_ms = match ts_to_epoch_ms(new_cursor) {
+        Some(ms) => ms,
+        None => return false,
+    };
+    match prev.and_then(ts_to_epoch_ms) {
+        Some(p) => new_ms > p,
+        None => true,
+    }
+}

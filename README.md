@@ -362,7 +362,7 @@ Almacenado en `%APPDATA%\g360-db-ventas\data\config.json`:
 >
 > **Disk IO Budget (crítico en free tier)**: el plan gratuito tiene un presupuesto de I/O de disco; si se agota, el throughput cae a **5 MB/s** y las queries revientan con `57014` (statement timeout). Los Full Sync (purga de toda la ventana + re-subida) y `VACUUM FULL` son los mayores consumidores. Recomendaciones: preferir el **sync incremental** (`sync_smart`) sobre el Full Sync; usar `VACUUM ANALYZE` (no `VACUUM FULL`) para mantenimiento; espaciar las limpiezas. El app ya hace el chequeo de cambios de forma **local-first** y el display usa `count=planned` para no gastar I/O remoto. El presupuesto se repone en el ciclo de facturación.
 >
-> **Purga por lotes**: `purge_supabase_window`, `resync_stale_months` y `cleanup_supabase_retention` borran por lotes de 500 `id` (`id=in.(...)`) en lugar de un DELETE mensual, para no exceder el `statement_timeout` de PostgREST.
+> **Purga por lotes**: `purge_supabase_in_window`, `resync_stale_months` y `cleanup_supabase_retention` borran por lotes de 2000 `id` (`id=in.(...)`) en lugar de un DELETE mensual, para no exceder el `statement_timeout` de PostgREST.
 >
 > Tras un Full Sync grande, el bloat se limpia solo con autovacuum; **NO** ejecutar `VACUUM FULL` (consume mucho I/O). Tras cualquier recreación de la tabla, re-aplicar RLS + índices con `supabase/RELOAD_CHECKLIST.sql`.
 
@@ -563,6 +563,32 @@ recapture.exe <desde> <hasta>    # re-captura un rango desde la intranet (pipeli
 reparse.exe                      # re-parsea los CSV de raw/ -> SQLite (sin intranet)
 importxls.exe <YYYY-MM> <xls>    # importa un XLS mensual manual (reemplaza el mes)
 query.exe                        # consulta la BD
+query.exe                        # consulta la BD
+api.exe                         # servidor HTTP read-only sobre SQLite (LAN)
+
+### API read-only (LAN)
+
+Servidor HTTP (axum) que expone datos de la BD local en modo solo lectura.
+Clientes sustentor consultan por HTTP en vez de abrir SQLite directo.
+
+```bash
+# Desarrollo local (solo loopback)
+cargo run --bin api
+
+# Exponer en LAN (requiere G360_API_BIND=0.0.0.0)
+G360_API_BIND=0.0.0.0 cargo run --bin api
+
+# Variables requeridas (ver .env.example)
+# G360_API_TOKEN=<token >=256 bits>
+# G360_API_CORS_ORIGINS=http://localhost:3000  (vacío = deshabilitado)
+```
+
+Endpoints: GET /api/health, /api/ventas, /api/ventas/{id}, /api/documento/{folio},
+/api/clientes/{id}/ventas, /api/analisis/comparativo, /api/analisis/historial/{sku}, /api/retornos/saldo.
+Auth: Authorization: Bearer <token> o X-API-Key: <token>. Sin token → 401.
+
+---
+
 ```
 
 ---

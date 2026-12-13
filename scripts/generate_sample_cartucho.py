@@ -4,7 +4,11 @@ Genera un cartucho ejemplo para desarrollo de apps cliente.
 Uso: python scripts/generate_sample_cartucho.py [--output path/to/cartucho.db]
 """
 
-import sqlite3, json, hashlib, os, sys
+import hashlib
+import json
+import os
+import sqlite3
+import sys
 from datetime import datetime, timezone
 
 COLS = [

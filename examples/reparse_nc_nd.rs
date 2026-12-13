@@ -1,6 +1,6 @@
+use g360_db_ventas::config::load_dotenv;
 use g360_db_ventas::db::writer::{init_pool, insert_ventas};
 use g360_db_ventas::processor::parser::parse_export_csv_with_cross;
-use g360_db_ventas::config::load_dotenv;
 use std::path::PathBuf;
 use tracing_subscriber::EnvFilter;
 
@@ -19,7 +19,8 @@ async fn main() -> anyhow::Result<()> {
 
     // Contar registros antes
     let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ventas")
-        .fetch_one(&pool).await?;
+        .fetch_one(&pool)
+        .await?;
     println!("registros antes: {before}");
 
     // Listar CSVs mensuales (no diarios)
@@ -41,11 +42,22 @@ async fn main() -> anyhow::Result<()> {
     let mut total_despues = 0usize;
 
     for csv in &csv_files {
-        let label = csv.file_stem().unwrap_or_default().to_string_lossy()
+        let label = csv
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
             .replace("ventas_", "");
         match parse_export_csv_with_cross(csv, &pool).await {
             Ok(ventas) => {
-                let n = insert_ventas(&pool, &ventas, g360_db_ventas::db::writer::ModoInsert::Mes, true).await?;
+                let ts = g360_db_ventas::db::writer::stamp_capturado_en(); // estampa por lote (archivo)
+                let n = insert_ventas(
+                    &pool,
+                    &ventas,
+                    g360_db_ventas::db::writer::ModoInsert::Mes,
+                    true,
+                    &ts,
+                )
+                .await?;
                 println!("  {label}: {n} filas insertadas");
                 total_despues += n;
             }
@@ -60,8 +72,12 @@ async fn main() -> anyhow::Result<()> {
 
     println!("\nResumen: {} meses re-parseados", csv_files.len());
     let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ventas")
-        .fetch_one(&pool).await?;
-    println!("registros despues: {after} (antes: {before}, delta: {:+})", after - before);
+        .fetch_one(&pool)
+        .await?;
+    println!(
+        "registros despues: {after} (antes: {before}, delta: {:+})",
+        after - before
+    );
     println!("re-parse completado");
     Ok(())
 }
