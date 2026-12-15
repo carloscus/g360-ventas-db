@@ -586,6 +586,25 @@ Endpoints: GET /api/health, /api/ventas, /api/ventas/{id}, /api/documento/{folio
 /api/clientes/{id}/ventas, /api/analisis/comparativo, /api/analisis/historial/{sku}, /api/retornos/saldo.
 Sin auth (red local confiable).
 
+#### Auto-start con Task Scheduler (sin tray icon)
+
+`api.exe` es un proceso de consola simple y estable: **sin ícono de bandeja, sin message loop, sin hilo separado**. Se inicia con `cargo run --bin api` o con el binario compilado y queda sirviendo hasta que se detiene (Ctrl+C o cierre de consola).
+
+Para ejecutarlo de fondo en Windows sin tray icon, crear una tarea en el Programador de Tareas (Task Scheduler) que lance el binario directamente:
+
+```powershell
+# Ejecutar como administrador
+$Action = New-ScheduledTaskAction -Execute "C:\...\target\release\api.exe"
+$Trigger = New-ScheduledTaskTrigger -Daily -At "07:00" -RandomDelay 00:10:00
+$Setting = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+Register-ScheduledTask -TaskName "G360 API" -Action $Action -Trigger $Trigger -Settings $Setting -Force
+```
+
+Variables de entorno recomendadas para la tarea (ver `.env.example`):
+`G360_API_BIND=127.0.0.1`, `G360_API_PORT=8080`, `G360_DB_PATH` (ruta a `historial.db`; si no se define se usa el de `config.json`).
+
+Al no haber tray icon ni ventana de UI, el proceso es estable y se detiene limpiamente al finalizar la tarea.
+
 ---
 
 ```
