@@ -1,9 +1,8 @@
 // Tests puros del API read-only (sin HTTP).
-// Cubre: build_where, filter_binds, clamp_limit, token_matches,
+// Cubre: build_where, filter_binds, clamp_limit,
 // integración SQL con pool in-memory, pool read-only y lookup por folio_unico.
-use g360_db_ventas::api::{build_where, clamp_limit, filter_binds, token_matches, VentasFilter};
+use g360_db_ventas::api::{build_where, clamp_limit, filter_binds, VentasFilter};
 use g360_db_ventas::db::schema::{CREATE_INDEXES_SQL, CREATE_TABLE_SQL};
-use sha2::{Digest, Sha256};
 
 /// Pool in-memory con esquema e índices creados.
 async fn pool() -> sqlx::SqlitePool {
@@ -213,28 +212,6 @@ fn clamp_limit_valor_dentro_de_rango() {
     assert_eq!(clamp_limit(Some(250), 100, 500), 250);
 }
 
-#[test]
-fn token_matches_case_sensitive() {
-    let tok = "MiTokenDePruebaConMasDe32Caracteres!!";
-    let hash = Sha256::digest(tok.as_bytes()).to_vec();
-    assert!(token_matches(tok, &hash), "mismo token => true");
-    assert!(
-        !token_matches("otrotoken", &hash),
-        "token distinto => false"
-    );
-    assert!(
-        !token_matches(tok.to_uppercase().as_str(), &hash),
-        "case-sensitive => false"
-    );
-}
-
-#[test]
-fn token_matches_vacio_devuelve_falso() {
-    let hash = Sha256::digest(b"cualquier cosa").to_vec();
-    assert!(!token_matches("", &hash), "vacío => false");
-    assert!(!token_matches("   ", &hash), "solo espacios => false");
-}
-
 #[tokio::test]
 async fn next_cursor_con_limit_mas_1_devuelve_some() {
     let p = pool().await;
@@ -418,4 +395,70 @@ async fn folio_lookup_devuelve_header_y_lineas() {
         .await
         .expect("query folio inexistente");
     assert!(vacio.is_empty(), "folio inexistente => sin filas");
+}
+
+#[test]
+fn build_where_fecha_desde_y_hasta_condiciones_orden() {
+    let f = VentasFilter {
+        fecha_desde: Some("2026-10-17".into()),
+        fecha_hasta: Some("2026-10-17".into()),
+        ..VentasFilter::default()
+    };
+    let (where_sql, nbinds) = build_where(&f).expect("fechas");
+    assert_eq!(where_sql, "WHERE fecha_orig >= ? AND fecha_orig <= ?");
+    assert_eq!(nbinds, 2);
+    let binds = filter_binds(&f);
+    assert_eq!(binds, vec!["2026-10-17", "2026-10-17"]);
+}
+
+#[test]
+fn build_where_fecha_invalida_devuelve_error() {
+    let f = VentasFilter {
+        fecha_desde: Some("2026-13-40".into()),
+        ..VentasFilter::default()
+    };
+    let err = build_where(&f).unwrap_err();
+    matches!(err, g360_db_ventas::api::ApiError::Unprocessable(_));
+}
+
+#[test]
+fn build_where_mes_y_fecha_and() {
+    let f = VentasFilter {
+        mes_desde: Some("2026-10".into()),
+        fecha_desde: Some("2026-10-17".into()),
+        ..VentasFilter::default()
+    };
+    let (where_sql, nbinds) = build_where(&f).expect("mes+fecha");
+    assert_eq!(where_sql.matches("AND").count(), 1, "mes + fecha => 1 AND");
+    assert_eq!(nbinds, 2, "mes_desde + fecha_desde => 2 binds");
+}
+
+#[test]
+fn build_where_incluir_nc_false_predicado_sin_bind() {
+    let mut f = VentasFilter::default();
+    f.incluir_nc = Some(false);
+    let (where_sql, nbinds) = build_where(&f).expect("incluir_nc false");
+    assert!(where_sql.contains("(tpo_doc LIKE 'F%' OR tpo_doc LIKE 'B%')"));
+    assert_eq!(nbinds, 0, "predicado por documento no agrega bind");
+
+    f.incluir_nc = Some(true);
+    let (w2, _) = build_where(&f).expect("incluir_nc true");
+    assert!(!w2.contains("LIKE 'F%'"), "incluir_nc true no restringe");
+
+    f.incluir_nc = None;
+    let (w3, _) = build_where(&f).expect("incluir_nc none");
+    assert!(!w3.contains("LIKE 'F%'"), "incluir_nc ausente no restringe");
+}
+
+#[test]
+fn build_where_referencia_condicion_bind() {
+    let f = VentasFilter {
+        referencia: Some("REF-123".into()),
+        ..VentasFilter::default()
+    };
+    let (where_sql, nbinds) = build_where(&f).expect("referencia");
+    assert_eq!(where_sql, "WHERE referencia = ?");
+    assert_eq!(nbinds, 1);
+    let binds = filter_binds(&f);
+    assert_eq!(binds, vec!["REF-123"]);
 }

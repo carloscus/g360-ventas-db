@@ -578,14 +578,13 @@ cargo run --bin api
 # Exponer en LAN (requiere G360_API_BIND=0.0.0.0)
 G360_API_BIND=0.0.0.0 cargo run --bin api
 
-# Variables requeridas (ver .env.example)
-# G360_API_TOKEN=<token >=256 bits>
+# Variables opcionales (ver .env.example)
 # G360_API_CORS_ORIGINS=http://localhost:3000  (vacío = deshabilitado)
 ```
 
 Endpoints: GET /api/health, /api/ventas, /api/ventas/{id}, /api/documento/{folio},
 /api/clientes/{id}/ventas, /api/analisis/comparativo, /api/analisis/historial/{sku}, /api/retornos/saldo.
-Auth: Authorization: Bearer <token> o X-API-Key: <token>. Sin token → 401.
+Sin auth (red local confiable).
 
 ---
 

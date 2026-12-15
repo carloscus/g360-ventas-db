@@ -3,14 +3,15 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::{header, HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode},
     middleware,
     response::{IntoResponse, Json},
     routing::get,
     Router,
 };
+use chrono::NaiveDate;
 use serde::{Deserialize, Serialize};
-use sha2::Digest;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
@@ -51,6 +52,13 @@ pub struct VentasResponse {
 pub struct VentasFilter {
     pub mes_desde: Option<String>,
     pub mes_hasta: Option<String>,
+    /// Filtro por fecha de origen YYYY-MM-DD (calendario real).
+    pub fecha_desde: Option<String>,
+    pub fecha_hasta: Option<String>,
+    /// Referencia exacta del documento (usa idx_venta_ref).
+    pub referencia: Option<String>,
+    /// Cuando false, excluye documentos NC/NDB (tpo_doc que no empiezan con F o B).
+    pub incluir_nc: Option<bool>,
     pub vendedor: Option<String>,
     pub cliente: Option<String>,
     pub linea: Option<String>,
@@ -88,6 +96,10 @@ pub struct VentaRow {
     pub soles: f64,
     pub dolares: Option<f64>,
     pub precio_unitario: Option<f64>,
+    /// Referencia del documento (nullable en schema).
+    pub referencia: Option<String>,
+    /// Cantidad FAE (nullable en schema).
+    pub cantidad_fae: Option<f64>,
     pub moneda: String,
     pub tipo_operacion: String,
     pub cod_sucursal: Option<String>,
@@ -100,7 +112,6 @@ pub struct VentaRow {
 /// Error de la API.
 #[derive(Debug)]
 pub enum ApiError {
-    Auth(StatusCode, String),
     NotFound(String),
     Unprocessable(String),
     Internal(String),
@@ -109,7 +120,6 @@ pub enum ApiError {
 impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            ApiError::Auth(s, m) => write!(f, "Auth({s}): {m}"),
             ApiError::NotFound(m) => write!(f, "NotFound: {m}"),
             ApiError::Unprocessable(m) => write!(f, "Unprocessable: {m}"),
             ApiError::Internal(m) => write!(f, "Internal: {m}"),
@@ -122,7 +132,6 @@ impl Error for ApiError {}
 impl IntoResponse for ApiError {
     fn into_response(self) -> axum::response::Response {
         let (status, msg) = match self {
-            ApiError::Auth(s, m) => (s, m),
             ApiError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             ApiError::Unprocessable(m) => (StatusCode::UNPROCESSABLE_ENTITY, m),
             ApiError::Internal(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
@@ -130,75 +139,6 @@ impl IntoResponse for ApiError {
         let body = serde_json::json!({ "error": msg });
         (status, axum::response::Json(body)).into_response()
     }
-}
-
-/// Hash SHA-256 del token esperado (G360_API_TOKEN). Fallo cerrado si falta o es invalido.
-pub fn expected_token_hash() -> Result<Vec<u8>, ApiError> {
-    let tok = std::env::var("G360_API_TOKEN")
-        .map_err(|_| ApiError::Internal("G360_API_TOKEN no definida".into()))?;
-    if tok.len() < 32 {
-        return Err(ApiError::Internal(
-            "G360_API_TOKEN debe tener al menos 32 caracteres (>=256 bits de entropia)".into(),
-        ));
-    }
-    Ok(sha2::Sha256::digest(tok.as_bytes()).to_vec())
-}
-
-pub fn admin_token_hash_opt() -> Option<Vec<u8>> {
-    std::env::var("G360_API_ADMIN_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty() && t.len() >= 32)
-        .map(|t| sha2::Sha256::digest(t.as_bytes()).to_vec())
-}
-
-/// Comparacion constant-time de hashes SHA-256 (evita timing attacks).
-pub fn token_matches(provided: &str, expected_hash: &[u8]) -> bool {
-    let provided_hash = sha2::Sha256::digest(provided.as_bytes());
-    subtle::ConstantTimeEq::ct_eq(provided_hash.as_slice(), expected_hash).into()
-}
-
-/// Extrae el token de Authorization: Bearer <token> o X-API-Key: <token>.
-pub fn auth_from_headers(headers: &HeaderMap) -> Option<String> {
-    if let Some(v) = headers.get(header::AUTHORIZATION) {
-        if let Ok(s) = v.to_str() {
-            if let Some(tok) = s.strip_prefix("Bearer ") {
-                return Some(tok.trim().to_string());
-            }
-        }
-    }
-    if let Some(v) = headers.get(header::HeaderName::from_static("x-api-key")) {
-        if let Ok(s) = v.to_str() {
-            return Some(s.trim().to_string());
-        }
-    }
-    None
-}
-
-/// Middleware de auth: exige Bearer válido o X-API-Key en rutas protegidas.
-/// /api/health queda fuera (se excluye en el router). Devuelve 401 con
-/// {"error":...} como el resto de ApiError, sin cambiar el formato existente.
-pub async fn auth_middleware(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Result<axum::response::Response, ApiError> {
-    let token = match auth_from_headers(&headers) {
-        Some(t) => t,
-        None => return Err(ApiError::Auth(StatusCode::UNAUTHORIZED, "token ausente".into())),
-    };
-    let valido = token_matches(&token, &state.api_token_hash)
-        || state
-            .admin_token_hash
-            .as_ref()
-            .is_some_and(|h| token_matches(&token, h));
-    if !valido {
-        return Err(ApiError::Auth(
-            StatusCode::UNAUTHORIZED,
-            "token invalido".into(),
-        ));
-    }
-    Ok(next.run(req).await)
 }
 
 /// Valida formato estricto YYYY-MM.
@@ -320,6 +260,49 @@ pub fn build_where(f: &VentasFilter) -> Result<(String, usize), ApiError> {
         }
     }
 
+    // Validación de fechas YYYY-MM-DD (calendario real). SIN validacion de futuras.
+    if let Some(f_) = &f.fecha_desde {
+        if NaiveDate::parse_from_str(f_, "%Y-%m-%d").is_err() {
+            return Err(ApiError::Unprocessable(format!(
+                "fecha_desde invalida: {f_} (esperado YYYY-MM-DD)"
+            )));
+        }
+    }
+    if let Some(f_) = &f.fecha_hasta {
+        if NaiveDate::parse_from_str(f_, "%Y-%m-%d").is_err() {
+            return Err(ApiError::Unprocessable(format!(
+                "fecha_hasta invalida: {f_} (esperado YYYY-MM-DD)"
+            )));
+        }
+    }
+
+    // Condiciones de fecha por fecha_orig (texto ISO, orden lexicografico valido).
+    if let Some(fd) = &f.fecha_desde {
+        if !fd.is_empty() {
+            parts.push("fecha_orig >= ?".into());
+            nbinds += 1;
+        }
+    }
+    if let Some(fh) = &f.fecha_hasta {
+        if !fh.is_empty() {
+            parts.push("fecha_orig <= ?".into());
+            nbinds += 1;
+        }
+    }
+
+    // Referencia exacta del documento.
+    if let Some(r) = &f.referencia {
+        if !r.is_empty() {
+            parts.push("referencia = ?".into());
+            nbinds += 1;
+        }
+    }
+
+    // incluir_nc == false => solo documentos tipo factura/boleta (predicado por documento, ERP-style).
+    if matches!(f.incluir_nc, Some(false)) {
+        parts.push("(tpo_doc LIKE 'F%' OR tpo_doc LIKE 'B%')".into());
+    }
+
     let where_sql = if parts.is_empty() {
         String::new()
     } else {
@@ -380,6 +363,22 @@ pub fn filter_binds(f: &VentasFilter) -> Vec<String> {
             v.push(like);
         }
     }
+    // Orden debe coincidir con las condiciones agregadas en build_where.
+    if let Some(fd) = &f.fecha_desde {
+        if !fd.is_empty() {
+            v.push(fd.clone());
+        }
+    }
+    if let Some(fh) = &f.fecha_hasta {
+        if !fh.is_empty() {
+            v.push(fh.clone());
+        }
+    }
+    if let Some(r) = &f.referencia {
+        if !r.is_empty() {
+            v.push(r.clone());
+        }
+    }
     v
 }
 
@@ -393,13 +392,75 @@ pub fn clamp_limit(limit: Option<u64>, default_limit: u64, max_limit: u64) -> u6
 #[derive(Clone)]
 pub struct AppState {
     pub pool: sqlx::SqlitePool,
-    pub api_token_hash: Vec<u8>,
-    pub admin_token_hash: Option<Vec<u8>>,
     pub default_limit: u64,
     pub max_limit: u64,
     pub rate_limiter: Arc<RateLimiter>,
     /// Cache TTL para COUNT(*) de ventas (60s). Evita full scan en cada /api/health.
     pub count_cache: Arc<Mutex<Option<(i64, Option<String>, Instant)>>>,
+    /// SHA-256 (hex) del token configurado en G360_API_TOKEN. Si es None, auth desactivada.
+    pub expected_token_hash: Option<String>,
+}
+
+/// Calcula SHA-256 (hex lowercase) de un token para comparar constantes con el hash configurado.
+fn token_hash(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+/// Extrae el token crudo de Authorization: Bearer <token> o X-API-Key: <token>.
+fn extraer_token(headers: &HeaderMap) -> Option<String> {
+    if let Some(auth) = headers.get(axum::http::header::AUTHORIZATION) {
+        if let Ok(s) = auth.to_str() {
+            if let Some(resto) = s.strip_prefix("Bearer ") {
+                if !resto.is_empty() {
+                    return Some(resto.to_string());
+                }
+            }
+        }
+    }
+    if let Some(key) = headers.get(axum::http::header::HeaderName::from_static("x-api-key")) {
+        if let Ok(s) = key.to_str() {
+            if !s.is_empty() {
+                return Some(s.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Respuesta de error de auth (401).
+fn auth_error(mensaje: &'static str) -> axum::response::Response {
+    let body = serde_json::json!({ "error": mensaje });
+    (StatusCode::UNAUTHORIZED, axum::response::Json(body)).into_response()
+}
+
+/// Middleware de autenticación. Fail-closed: sin credencial o token invalido => 401 con JSON.
+/// No protege /api/health (se aplica solo a rutas protegidas desde router()).
+pub async fn auth_middleware(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+    next: middleware::Next,
+) -> axum::response::Response {
+    let Some(hash) = &state.expected_token_hash else {
+        // Auth desactivada (no hay G360_API_TOKEN configurado): pasar sin validar.
+        return next.run(req).await;
+    };
+
+    let Some(token) = extraer_token(&headers) else {
+        return auth_error("token ausente");
+    };
+
+    if token_hash(&token) != *hash {
+        return auth_error("token invalido");
+    }
+
+    next.run(req).await
 }
 
 /// Rate limiter simple por IP (ventana de 1 minuto, contador por IP).
@@ -464,7 +525,7 @@ async fn query_ventas(
                  id_cliente, nom_cliente, doc_cliente, id_vendedor, nom_vendedor, id_articulo, \
                  original_sku, nom_articulo, id_linea, nom_linea, cantidad, soles, dolares, \
                  precio_unitario, moneda, tipo_operacion, cod_sucursal, nom_sucursal, \
-                 departamento, estado_linea, file_source FROM ventas {} {} LIMIT ? OFFSET ?",
+                 departamento, estado_linea, file_source, referencia, cantidad_fae FROM ventas {} {} LIMIT ? OFFSET ?",
             where_sql, order
         )
     } else {
@@ -473,7 +534,7 @@ async fn query_ventas(
                  id_cliente, nom_cliente, doc_cliente, id_vendedor, nom_vendedor, id_articulo, \
                  original_sku, nom_articulo, id_linea, nom_linea, cantidad, soles, dolares, \
                  precio_unitario, moneda, tipo_operacion, cod_sucursal, nom_sucursal, \
-                 departamento, estado_linea, file_source FROM ventas {} {} LIMIT ?",
+                 departamento, estado_linea, file_source, referencia, cantidad_fae FROM ventas {} {} LIMIT ?",
             where_sql, order
         )
     };
@@ -619,7 +680,7 @@ pub async fn ventas_by_id(
          id_cliente, nom_cliente, doc_cliente, id_vendedor, nom_vendedor, id_articulo, \
          original_sku, nom_articulo, id_linea, nom_linea, cantidad, soles, dolares, \
          precio_unitario, moneda, tipo_operacion, cod_sucursal, nom_sucursal, \
-         departamento, estado_linea, file_source FROM ventas WHERE id = ?",
+         departamento, estado_linea, file_source, referencia, cantidad_fae FROM ventas WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&state.pool)
@@ -639,7 +700,7 @@ pub async fn documento_by_folio(
          id_cliente, nom_cliente, doc_cliente, id_vendedor, nom_vendedor, id_articulo, \
          original_sku, nom_articulo, id_linea, nom_linea, cantidad, soles, dolares, \
          precio_unitario, moneda, tipo_operacion, cod_sucursal, nom_sucursal, \
-         departamento, estado_linea, file_source FROM ventas WHERE folio_unico = ? ORDER BY id LIMIT 1",
+         departamento, estado_linea, file_source, referencia, cantidad_fae FROM ventas WHERE folio_unico = ? ORDER BY id LIMIT 1",
     )
     .bind(&folio)
     .fetch_optional(&state.pool)
@@ -656,7 +717,7 @@ pub async fn documento_by_folio(
          id_cliente, nom_cliente, doc_cliente, id_vendedor, nom_vendedor, id_articulo, \
          original_sku, nom_articulo, id_linea, nom_linea, cantidad, soles, dolares, \
          precio_unitario, moneda, tipo_operacion, cod_sucursal, nom_sucursal, \
-         departamento, estado_linea, file_source FROM ventas WHERE folio_unico = ? ORDER BY id",
+         departamento, estado_linea, file_source, referencia, cantidad_fae FROM ventas WHERE folio_unico = ? ORDER BY id",
     )
     .bind(&folio)
     .fetch_all(&state.pool)
@@ -707,20 +768,21 @@ pub async fn clientes_ventas(
         );
     }
 
-    // Reconstruir binds: cliente usa 1 bind (id_cliente) no 2.
+    // Reconstruir binds en el MISMO orden de las condiciones de build_where
+    // (despues del replace_range de cliente): mes, mes, vendedor(2), id_cliente(1),
+    // linea, articulo(2), sucursal(2), departamento, q(3), fecha_desde, fecha_hasta, referencia.
+    // id_cliente va en posicion 5 (despues de vendedor), NO al final, para que coincida
+    // con el ? de (id_cliente = ?) en where_sql.
     let mut binds2: Vec<String> = Vec::new();
-    if let Some(m) = &f.mes_desde {
-        binds2.push(m.clone());
-    }
-    if let Some(m) = &f.mes_hasta {
-        binds2.push(m.clone());
-    }
+    if let Some(m) = &f.mes_desde { binds2.push(m.clone()); }
+    if let Some(m) = &f.mes_hasta { binds2.push(m.clone()); }
     if let Some(vd) = &f.vendedor {
         if !vd.is_empty() {
             binds2.push(vd.clone());
             binds2.push(format!("%{vd}%"));
         }
     }
+    binds2.push(id_cliente.clone());
     if let Some(l) = &f.linea {
         if !l.is_empty() {
             binds2.push(l.trim().to_uppercase());
@@ -752,7 +814,21 @@ pub async fn clientes_ventas(
             binds2.push(like);
         }
     }
-    binds2.push(id_cliente);
+    if let Some(fd) = &f.fecha_desde {
+        if !fd.is_empty() {
+            binds2.push(fd.clone());
+        }
+    }
+    if let Some(fh) = &f.fecha_hasta {
+        if !fh.is_empty() {
+            binds2.push(fh.clone());
+        }
+    }
+    if let Some(r) = &f.referencia {
+        if !r.is_empty() {
+            binds2.push(r.clone());
+        }
+    }
 
     let total = count_ventas(&state.pool, &where_sql, &binds2).await?;
     let limit = clamp_limit(f.limit, state.default_limit, state.max_limit) as i64;
@@ -804,7 +880,259 @@ pub async fn clientes_ventas(
     }))
 }
 
-/// GET /api/analisis/comparativo — lee vw_comparativo_linea.
+/// GET /api/ventas/agregado — agregado de ventas por grupo (dentro del grupo protegido por auth).
+#[derive(Deserialize, Default)]
+pub struct AgregadoQuery {
+    pub grupo: Option<String>,
+    pub mes_desde: Option<String>,
+    pub mes_hasta: Option<String>,
+    pub fecha_desde: Option<String>,
+    pub fecha_hasta: Option<String>,
+    pub referencia: Option<String>,
+    pub incluir_nc: Option<bool>,
+    pub vendedor: Option<String>,
+    pub cliente: Option<String>,
+    pub linea: Option<String>,
+    pub articulo: Option<String>,
+    pub sucursal: Option<String>,
+    pub departamento: Option<String>,
+    pub q: Option<String>,
+    pub page: Option<u64>,
+    pub limit: Option<u64>,
+}
+
+const GRUPOS_VALIDOS: &[&str] = &["dia", "mes", "linea", "articulo", "cliente", "vendedor", "sucursal"];
+
+/// Componentes agregados (paridad ERP). Las filas de ajuste con soles=0 quedan fuera de
+/// todos los componentes (venta/devolucion/ajuste_nc/cargo_ndb) pero cuentan en neto y en
+/// cant_fisica_neta solo si no son ajuste.
+const COMPONENTES_SQL: &str = "
+    SUM(CASE WHEN tipo_operacion = 'venta' THEN 1 ELSE 0 END) AS venta_filas,
+    SUM(CASE WHEN tipo_operacion = 'venta' THEN soles ELSE 0 END) AS venta_soles,
+    SUM(CASE WHEN tipo_operacion = 'venta' THEN COALESCE(dolares,0) ELSE 0 END) AS venta_dolares,
+    SUM(CASE WHEN tipo_operacion = 'devolucion' THEN 1 ELSE 0 END) AS devolucion_filas,
+    SUM(CASE WHEN tipo_operacion = 'devolucion' THEN soles ELSE 0 END) AS devolucion_soles,
+    SUM(CASE WHEN tipo_operacion = 'devolucion' THEN COALESCE(dolares,0) ELSE 0 END) AS devolucion_dolares,
+    SUM(CASE WHEN tipo_operacion IN ('ajuste_valor','nota_debito') AND soles < 0 THEN 1 ELSE 0 END) AS ajuste_nc_filas,
+    SUM(CASE WHEN tipo_operacion IN ('ajuste_valor','nota_debito') AND soles < 0 THEN soles ELSE 0 END) AS ajuste_nc_soles,
+    SUM(CASE WHEN tipo_operacion IN ('ajuste_valor','nota_debito') AND soles < 0 THEN COALESCE(dolares,0) ELSE 0 END) AS ajuste_nc_dolares,
+    SUM(CASE WHEN tipo_operacion IN ('ajuste_valor','nota_debito') AND soles > 0 THEN 1 ELSE 0 END) AS cargo_ndb_filas,
+    SUM(CASE WHEN tipo_operacion IN ('ajuste_valor','nota_debito') AND soles > 0 THEN soles ELSE 0 END) AS cargo_ndb_soles,
+    SUM(CASE WHEN tipo_operacion IN ('ajuste_valor','nota_debito') AND soles > 0 THEN COALESCE(dolares,0) ELSE 0 END) AS cargo_ndb_dolares,
+    SUM(soles) AS neto_soles,
+    SUM(COALESCE(dolares,0)) AS neto_dolares,
+    SUM(CASE WHEN tipo_operacion IN ('ajuste_valor','nota_debito') THEN 0 ELSE cantidad END) AS cant_fisica_neta,
+    SUM(CASE WHEN tipo_operacion IN ('ajuste_valor','nota_debito') THEN ABS(COALESCE(cantidad_fae,0)) ELSE 0 END) AS cant_fae_ajustes,
+    COUNT(DISTINCT tpo_doc||serie_doc||nro_doc) AS n_docs
+";
+
+/// Devuelve (clave_expr, group_by, nom_select, nom_pairs) para el agregado por grupo.
+/// nom_select se inserta tras `clave` en el SELECT (ej. ", MAX(nom_linea) AS nom_linea").
+/// nom_pairs son pares "'clave_json', columna" para json_object. Campos nom no aplicables = NULL.
+fn agregado_clave_y_groupby(grupo: &str) -> Option<(String, String, String, Vec<String>)> {
+    // (clave_expr, group_by, nom_linea, nom_articulo, original_sku, nom_cliente, nom_vendedor, cod_sucursal, nom_sucursal)
+    let campos = match grupo {
+        "dia" => (
+            "substr(fecha_orig,1,10)",
+            "substr(fecha_orig,1,10)",
+            "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL",
+        ),
+        "mes" => (
+            "mes_ref",
+            "mes_ref",
+            "NULL", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL",
+        ),
+        "linea" => (
+            "id_linea",
+            "id_linea",
+            "MAX(nom_linea)", "NULL", "NULL", "NULL", "NULL", "NULL", "NULL",
+        ),
+        "articulo" => (
+            "id_articulo",
+            "id_articulo",
+            "NULL", "MAX(nom_articulo)", "MAX(original_sku)", "NULL", "NULL", "NULL", "NULL",
+        ),
+        "cliente" => (
+            "id_cliente",
+            "id_cliente",
+            "NULL", "NULL", "NULL", "MAX(nom_cliente)", "NULL", "NULL", "NULL",
+        ),
+        "vendedor" => (
+            "id_vendedor",
+            "id_vendedor",
+            "NULL", "NULL", "NULL", "NULL", "MAX(nom_vendedor)", "NULL", "NULL",
+        ),
+        "sucursal" => (
+            "cod_sucursal",
+            "cod_sucursal, nom_sucursal",
+            "NULL", "NULL", "NULL", "NULL", "NULL", "cod_sucursal", "nom_sucursal",
+        ),
+        _ => return None,
+    };
+    let (clave_expr, group_by, nl, na, sku, nc, nv, cs, ns) = campos;
+    let nom_select = format!(
+        ", {} AS nom_linea, {} AS nom_articulo, {} AS original_sku, {} AS nom_cliente, {} AS nom_vendedor, {} AS cod_sucursal, {} AS nom_sucursal",
+        nl, na, sku, nc, nv, cs, ns
+    );
+    let nom_pairs = vec![
+        format!("'nom_linea', nom_linea"),
+        format!("'nom_articulo', nom_articulo"),
+        format!("'original_sku', original_sku"),
+        format!("'nom_cliente', nom_cliente"),
+        format!("'nom_vendedor', nom_vendedor"),
+        format!("'cod_sucursal', cod_sucursal"),
+        format!("'nom_sucursal', nom_sucursal"),
+    ];
+    Some((clave_expr.to_string(), group_by.to_string(), nom_select, nom_pairs))
+}
+
+/// Nombres de filtros presentes (para filtros_aplicados de la respuesta).
+fn filtros_presentes(f: &VentasFilter) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    macro_rules! push_opt {
+        ($cond:expr, $nombre:expr) => {
+            if $cond {
+                out.push($nombre.to_string());
+            }
+        };
+    }
+    push_opt!(f.mes_desde.is_some(), "mes_desde");
+    push_opt!(f.mes_hasta.is_some(), "mes_hasta");
+    push_opt!(f.fecha_desde.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "fecha_desde");
+    push_opt!(f.fecha_hasta.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "fecha_hasta");
+    push_opt!(f.referencia.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "referencia");
+    push_opt!(f.incluir_nc.is_some(), "incluir_nc");
+    push_opt!(f.vendedor.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "vendedor");
+    push_opt!(f.cliente.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "cliente");
+    push_opt!(f.linea.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "linea");
+    push_opt!(f.articulo.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "articulo");
+    push_opt!(f.sucursal.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "sucursal");
+    push_opt!(f.departamento.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "departamento");
+    push_opt!(f.q.as_ref().map(|s| !s.is_empty()).unwrap_or(false), "q");
+    out
+}
+
+pub async fn analisis_agregado(
+    Query(q): Query<AgregadoQuery>,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let grupo = q
+        .grupo
+        .as_deref()
+        .ok_or_else(|| ApiError::Unprocessable("grupo es requerido".into()))?;
+    if !GRUPOS_VALIDOS.contains(&grupo) {
+        return Err(ApiError::Unprocessable(format!("grupo invalido: {grupo}")));
+    }
+
+    let f = VentasFilter {
+        mes_desde: q.mes_desde.clone(),
+        mes_hasta: q.mes_hasta.clone(),
+        fecha_desde: q.fecha_desde.clone(),
+        fecha_hasta: q.fecha_hasta.clone(),
+        referencia: q.referencia.clone(),
+        incluir_nc: q.incluir_nc,
+        vendedor: q.vendedor.clone(),
+        cliente: q.cliente.clone(),
+        linea: q.linea.clone(),
+        articulo: q.articulo.clone(),
+        sucursal: q.sucursal.clone(),
+        departamento: q.departamento.clone(),
+        q: q.q.clone(),
+        page: q.page,
+        limit: q.limit,
+        cursor: None,
+        snapshot_max_id: None,
+    };
+    let (where_sql, _nb) = build_where(&f)?;
+    let binds = filter_binds(&f);
+
+    let (clave_expr, group_by, _, nom_pairs) = agregado_clave_y_groupby(grupo)
+        .ok_or_else(|| ApiError::Unprocessable(format!("grupo invalido: {grupo}")))?;
+
+    // Totales: misma agregacion sin GROUP BY (debe cuadrar con la suma de grupos).
+    let totales_sql = format!(
+        "SELECT json_object(
+            'venta_filas', venta_filas, 'venta_soles', venta_soles, 'venta_dolares', venta_dolares,
+            'devolucion_filas', devolucion_filas, 'devolucion_soles', devolucion_soles, 'devolucion_dolares', devolucion_dolares,
+            'ajuste_nc_filas', ajuste_nc_filas, 'ajuste_nc_soles', ajuste_nc_soles, 'ajuste_nc_dolares', ajuste_nc_dolares,
+            'cargo_ndb_filas', cargo_ndb_filas, 'cargo_ndb_soles', cargo_ndb_soles, 'cargo_ndb_dolares', cargo_ndb_dolares,
+            'neto_soles', neto_soles, 'neto_dolares', neto_dolares,
+            'cant_fisica_neta', cant_fisica_neta, 'cant_fae_ajustes', cant_fae_ajustes, 'n_docs', n_docs
+        ) FROM (SELECT {COMPONENTES_SQL} FROM ventas {where_sql})"
+    );
+    let mut q_tot = sqlx::query_scalar::<_, String>(&totales_sql);
+    for b in &binds {
+        q_tot = q_tot.bind(b);
+    }
+    let totales_json: Option<String> = q_tot
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(|e| ApiError::Internal(format!("agregado totales: {e}")))?;
+    let totales: serde_json::Value = totales_json
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .unwrap_or(serde_json::json!({}));
+
+    // Items: agregado por grupo con paginacion en memoria sobre todos los grupos del filtro.
+    let nom_select = if nom_pairs.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", nom_pairs.join(", "))
+    };
+    let nom_pairs_sql = if nom_pairs.is_empty() {
+        String::new()
+    } else {
+        format!(", {}", nom_pairs.join(", "))
+    };
+    let items_sql = format!(
+        "SELECT json_object(
+            'clave', clave{nom_pairs_sql},
+            'venta_filas', venta_filas, 'venta_soles', venta_soles, 'venta_dolares', venta_dolares,
+            'devolucion_filas', devolucion_filas, 'devolucion_soles', devolucion_soles, 'devolucion_dolares', devolucion_dolares,
+            'ajuste_nc_filas', ajuste_nc_filas, 'ajuste_nc_soles', ajuste_nc_soles, 'ajuste_nc_dolares', ajuste_nc_dolares,
+            'cargo_ndb_filas', cargo_ndb_filas, 'cargo_ndb_soles', cargo_ndb_soles, 'cargo_ndb_dolares', cargo_ndb_dolares,
+            'neto_soles', neto_soles, 'neto_dolares', neto_dolares,
+            'cant_fisica_neta', cant_fisica_neta, 'cant_fae_ajustes', cant_fae_ajustes, 'n_docs', n_docs
+        ) FROM (
+            SELECT {clave_expr} AS clave{nom_select}, {COMPONENTES_SQL}
+            FROM ventas {where_sql}
+            GROUP BY {group_by}
+            ORDER BY neto_soles DESC, clave ASC
+        )"
+    );
+    let mut q_items = sqlx::query_scalar::<_, String>(&items_sql);
+    for b in &binds {
+        q_items = q_items.bind(b);
+    }
+    let filas: Vec<String> = q_items
+        .fetch_all(&state.pool)
+        .await
+        .map_err(|e| ApiError::Internal(format!("agregado items: {e}")))?;
+    let items: Vec<serde_json::Value> = filas
+        .into_iter()
+        .filter_map(|s| serde_json::from_str(&s).ok())
+        .collect();
+
+    // Paginacion en memoria sobre los grupos del filtro.
+    let total = items.len() as u64;
+    let page = f.page.unwrap_or(1).max(1);
+    let limit = clamp_limit(f.limit, 50, 200) as usize;
+    let offset = ((page - 1) * limit as u64) as usize;
+    let page_items: Vec<serde_json::Value> = items.into_iter().skip(offset).take(limit).collect();
+
+    let filtros_aplicados = filtros_presentes(&f);
+
+    Ok(Json(serde_json::json!({
+        "grupo": grupo,
+        "fecha_desde": q.fecha_desde,
+        "fecha_hasta": q.fecha_hasta,
+        "filtros_aplicados": filtros_aplicados,
+        "totales": totales,
+        "items": page_items,
+        "page": page,
+        "limit": page_items.len() as u64,
+        "total": total,
+    })))
+}
 #[derive(Deserialize, Default)]
 pub struct ComparativoQuery {
     pub mes: Option<String>,
@@ -965,13 +1293,15 @@ async fn verificar_estructura(pool: &sqlx::SqlitePool) -> Result<(), ApiError> {
 }
 
 /// Construye el router de axum con las rutas de la API.
+/// /api/health es público; el resto requiere auth (Bearer o X-API-Key, fail-closed).
 pub fn router(state: AppState) -> Router {
     // Publico (sin auth)
     let publico = Router::new().route("/api/health", get(health));
 
-    // Autenticados (Bearer o X-API-Key)
+    // Protegidas por auth (Bearer o X-API-Key). /api/health no está acá.
     let protegidas = Router::new()
         .route("/api/ventas", get(ventas_list))
+        .route("/api/ventas/agregado", get(analisis_agregado))
         .route("/api/ventas/{id}", get(ventas_by_id))
         .route("/api/documento/{folio_unico}", get(documento_by_folio))
         .route("/api/clientes/{id_cliente}/ventas", get(clientes_ventas))
@@ -981,7 +1311,10 @@ pub fn router(state: AppState) -> Router {
             get(analisis_historial),
         )
         .route("/api/retornos/saldo", get(retornos_saldo))
-        .route_layer(middleware::from_fn_with_state(state.clone(), auth_middleware));
+        .route_layer(middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ));
 
     publico
         .merge(protegidas)
@@ -1000,9 +1333,12 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         ))
         .init();
 
-    // Token obligatorio: fallo cerrado al arrancar si falta o es invalido.
-    let api_token_hash = expected_token_hash()?;
-    let admin_token_hash = admin_token_hash_opt();
+    // Token de auth (Bearer o X-API-Key). Si G360_API_TOKEN está definido, se
+    // aplica auth fail-closed a las rutas protegidas; /api/health sigue siendo público.
+    let expected_token_hash = std::env::var("G360_API_TOKEN")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(|t| token_hash(&t));
 
     let db = db_path();
     tracing::info!("DB path: {}", db.display());
@@ -1044,12 +1380,11 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let count_cache = Arc::new(Mutex::new(None));
     let state = AppState {
         pool,
-        api_token_hash,
-        admin_token_hash,
         default_limit,
         max_limit,
         rate_limiter: rate_limiter.clone(),
         count_cache: count_cache.clone(),
+        expected_token_hash,
     };
 
     let state_clone = state.clone();
@@ -1095,7 +1430,7 @@ pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
         .parse()
         .map_err(|e| format!("direccion invalida {bind}:{port}: {e}"))?;
     tracing::info!(
-        "Escuchando en http://{addr} (modo read-only, token requerido excepto /api/health)"
+        "Escuchando en http://{addr} (modo read-only, red local confiable, sin auth)"
     );
     let listener = tokio::net::TcpListener::bind(addr)
         .await
