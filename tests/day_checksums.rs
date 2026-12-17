@@ -1,5 +1,5 @@
 // Tests para day_checksums y versionado de contrato.
-use g360_db_ventas::db::{writer, schema};
+use g360_db_ventas::db::{schema, writer};
 use sqlx::sqlite::SqlitePoolOptions;
 
 async fn setup_test_pool() -> sqlx::SqlitePool {
@@ -25,13 +25,15 @@ async fn setup_test_pool() -> sqlx::SqlitePool {
         .await
         .unwrap();
     // Sembrar meta
-    sqlx::query(r#"
+    sqlx::query(
+        r#"
         INSERT OR REPLACE INTO g360_meta (key, value, actualizado_en)
         VALUES
             ('contracto_version', cast(? as text), datetime('now')),
             ('dim_schema_version', cast(? as text), datetime('now')),
             ('normalizacion_version', cast(? as text), datetime('now'))
-    "#)
+    "#,
+    )
     .bind(schema::CONTRACTO_VERSION)
     .bind(schema::DIM_SCHEMA_VERSION)
     .bind(schema::NORMALIZACION_VERSION)

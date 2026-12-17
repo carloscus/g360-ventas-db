@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Context, Result};
-use chrono::{Datelike, Duration, NaiveDate};
+use chrono::{Datelike, Duration, NaiveDate, Weekday};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration as StdDuration, Instant};
@@ -7,17 +7,58 @@ use tokio::time::sleep;
 use tracing::{info, warn};
 
 use crate::browser::captor::MonthRange;
+use crate::capture_state::{now_secs, CapturePhase, SharedProgress};
 use crate::config::{raw_dir, SLEEP_BETWEEN_MONTHS};
-use crate::db::writer::{init_pool, insert_ventas, ModoInsert};
+use crate::db::writer::{init_pool, insert_ventas, stamp_capturado_en, ModoInsert};
 use crate::processor::parser::parse_export_csv_with_cross;
-use crate::capture_state::{CapturePhase, SharedProgress, now_secs};
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
 const LOCK_FILE: &str = "capture.lock";
 
+/// Determina si los días faltantes son un bloque contiguo al final del mes
+/// compuesto únicamente por fines de semana (sábado/domingo).
+///
+/// Requisitos (todos deben cumplirse):
+/// - `faltantes` no vacío
+/// - la última fecha faltante == `month_end` (bloque llega al final del mes)
+/// - todas las fechas faltantes son sábado o domingo
+/// - las fechas faltantes son contiguas y no hay faltantes antes del inicio del bloque
+///   (es decir, faltantes == [primer_faltante ..= month_end] sin huecos)
+///
+/// Cuando se cumple, el mes puede aceptarse como completo sin inventar datos:
+/// los días faltantes son simplemente no laborables.
+pub fn tail_non_working_days(faltantes: &[NaiveDate], month_end: NaiveDate) -> bool {
+    if faltantes.is_empty() {
+        return false;
+    }
+    // Último faltante debe ser el final del mes
+    if *faltantes.last().unwrap() != month_end {
+        return false;
+    }
+    // Todas deben ser fin de semana (sabado o domingo)
+    if !faltantes
+        .iter()
+        .all(|d| d.weekday() == Weekday::Sat || d.weekday() == Weekday::Sun)
+    {
+        return false;
+    }
+    // Deben ser contiguas y ocupar desde el primer faltante hasta month_end
+    let first = faltantes.first().unwrap();
+    let expected_count = month_end.signed_duration_since(*first).num_days() + 1;
+    if faltantes.len() as i64 != expected_count {
+        return false;
+    }
+    // Coincidencia exacta con el rango esperado (garantiza contigüidad y sin huecos previos)
+    let expected: Vec<NaiveDate> = (0..expected_count)
+        .map(|i| *first + Duration::days(i))
+        .collect();
+    faltantes == expected.as_slice()
+}
+
 /// Flag global de abort — compartido con http.rs para cortar GET/POST largos.
-pub static CAPTURE_ABORT_GLOBAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub static CAPTURE_ABORT_GLOBAL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// Inserta ventas con retry automático ante `database is locked`.
 ///
@@ -31,7 +72,9 @@ pub fn validar_no_perdida_split(label: &str, n_merged: usize, n_referencia: usiz
     if n_referencia > 0 && n_merged < n_referencia {
         return Err(anyhow!(
             "abort: split de {} entregó {} filas < referencia sin split {} (pérdida BDI)",
-            label, n_merged, n_referencia
+            label,
+            n_merged,
+            n_referencia
         ));
     }
     Ok(())
@@ -45,8 +88,11 @@ async fn insert_with_retry(
 ) -> Result<usize> {
     const MAX_RETRY: u32 = 3;
     let mut intento = 0u32;
+    // Estampa de lote UNICA para toda la corrida (los retries la reusan):
+    // todas las filas del lote comparten el timestamp de su captura.
+    let ts = stamp_capturado_en();
     loop {
-        match insert_ventas(pool, ventas, modo, false).await {
+        match insert_ventas(pool, ventas, modo, false, &ts).await {
             Ok(n) => return Ok(n),
             Err(e) if e.to_string().contains("database is locked") && intento < MAX_RETRY => {
                 intento += 1;
@@ -120,11 +166,16 @@ impl Drop for LockGuard {
         // Drop del File directamente — Drop impl se encarga cuando el campo sale del scope
         // Reintentar borrado hasta 3 veces (Windows puede tardar en liberar)
         for _ in 0..3 {
-            if std::fs::remove_file(&self.path).is_ok() { break; }
+            if std::fs::remove_file(&self.path).is_ok() {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
         // Fallback: si aún existe, truncar para que stale check lo borre rapido
-        if self.path.exists() { let _ = std::fs::write(&self.path, ""); let _ = std::fs::remove_file(&self.path); }
+        if self.path.exists() {
+            let _ = std::fs::write(&self.path, "");
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -149,7 +200,10 @@ fn acquire_lock(raw: &std::path::Path) -> Result<LockGuard> {
     let _ = writeln!(f, "pid={}", std::process::id());
     let _ = writeln!(f, "started_at={}", now_secs());
     let _ = f.sync_all();
-    Ok(LockGuard { _file: f, path: lock_path })
+    Ok(LockGuard {
+        _file: f,
+        path: lock_path,
+    })
 }
 
 /// Spawn a background task that periodically writes the progress state to stdout.
@@ -163,7 +217,13 @@ async fn spawn_progress_writer(shared: SharedProgress) -> tokio::task::JoinHandl
             sleep(StdDuration::from_secs(2)).await;
             let (phase, progress, message, current, started_at) = {
                 let s = shared.lock().unwrap();
-                (s.phase.clone(), s.progress, s.message.clone(), s.current_item.clone(), s.started_at)
+                (
+                    s.phase.clone(),
+                    s.progress,
+                    s.message.clone(),
+                    s.current_item.clone(),
+                    s.started_at,
+                )
             };
             let terminal = matches!(
                 phase,
@@ -183,7 +243,12 @@ async fn spawn_progress_writer(shared: SharedProgress) -> tokio::task::JoinHandl
             let elapsed_sec = elapsed % 60;
             info!(
                 "[PROGRESS] phase={} progress={:.1}% msg=\"{}\" current=\"{}\" elapsed={:02}:{:02}",
-                phase, progress * 100.0, message, current, elapsed_min, elapsed_sec
+                phase,
+                progress * 100.0,
+                message,
+                current,
+                elapsed_min,
+                elapsed_sec
             );
         }
     })
@@ -203,53 +268,89 @@ async fn build_pending(
     if daily {
         let pool = init_pool().await?;
         let last: Option<String> = sqlx::query_scalar("SELECT MAX(fecha_orig) FROM ventas")
-            .fetch_one(&pool).await.unwrap_or(None);
+            .fetch_one(&pool)
+            .await
+            .unwrap_or(None);
         let last_date = last
             .and_then(|s| NaiveDate::parse_from_str(&s, "%Y-%m-%d").ok())
             .unwrap_or(NaiveDate::from_ymd_opt(2021, 1, 1).unwrap());
         let floor = NaiveDate::from_ymd_opt(2021, 1, 1).unwrap();
-        let start_from = if last_date > floor { last_date - Duration::days(1) } else { last_date };
+        let start_from = if last_date > floor {
+            last_date - Duration::days(1)
+        } else {
+            last_date
+        };
         let gap_days = (today - start_from).num_days().max(0) as u32;
         if gap_days > 7 {
-            info!("sync inteligente: {} dias pendientes -> modo mensual (optimizado)", gap_days);
-            let ranges = gen_month_range(start_from.year(), start_from.month(), today.year(), today.month(), today);
+            info!(
+                "sync inteligente: {} dias pendientes -> modo mensual (optimizado)",
+                gap_days
+            );
+            let ranges = gen_month_range(
+                start_from.year(),
+                start_from.month(),
+                today.year(),
+                today.month(),
+                today,
+            );
             let current_month = today.format("%Y-%m").to_string();
             for r in ranges {
                 let csv = raw.join(format!("ventas_{}.csv", r.label));
                 let incomplete = raw.join(format!("failed_{}.json", r.label)).exists();
                 let exists = csv.exists()
                     && !incomplete
-                    && std::fs::metadata(&csv).map(|m| m.len() > 1000).unwrap_or(false);
+                    && std::fs::metadata(&csv)
+                        .map(|m| m.len() > 1000)
+                        .unwrap_or(false);
                 // No saltar el mes actual: puede tener datos nuevos del dia
                 if r.label == current_month || !exists {
                     pending.push(r);
                 }
             }
         } else {
-            info!("sync inteligente: {} dias pendientes -> modo diario (preciso)", gap_days);
+            info!(
+                "sync inteligente: {} dias pendientes -> modo diario (preciso)",
+                gap_days
+            );
             let mut d = start_from;
             while d <= today {
                 let label = d.format("%Y-%m-%d").to_string();
-                pending.push(MonthRange { start: d, end: d, label });
+                pending.push(MonthRange {
+                    start: d,
+                    end: d,
+                    label,
+                });
                 d += Duration::days(1);
             }
         }
-        info!("sync: last={} hoy={} -> {} items pendientes", last_date, today, pending.len());
+        info!(
+            "sync: last={} hoy={} -> {} items pendientes",
+            last_date,
+            today,
+            pending.len()
+        );
     } else {
         let start_default = NaiveDate::from_ymd_opt(2021, 1, 1).unwrap();
         let s: NaiveDate = if _sd.is_empty() || _sd.contains("--") {
             start_default
         } else {
-            NaiveDate::parse_from_str(&_sd.to_string(), "%Y-%m-%d").ok().unwrap_or(start_default)
+            NaiveDate::parse_from_str(_sd, "%Y-%m-%d")
+                .ok()
+                .unwrap_or(start_default)
         };
         let e: NaiveDate = if _ed.is_empty() || _ed.contains("--") {
             today
         } else {
-            NaiveDate::parse_from_str(&_ed.to_string(), "%Y-%m-%d").ok().unwrap_or(today)
+            NaiveDate::parse_from_str(_ed, "%Y-%m-%d")
+                .ok()
+                .unwrap_or(today)
         };
         if s > e {
             info!("rango invalido (desde > hasta): {} -> {}", _sd, _ed);
-            shared.lock().unwrap().set_phase(CapturePhase::Idle, "Rango invalido");
+            shared
+                .lock()
+                .unwrap()
+                .set_phase(CapturePhase::Idle, "Rango invalido");
             return Ok(Vec::new());
         }
         let ranges = gen_month_range(s.year(), s.month(), e.year(), e.month(), e);
@@ -262,13 +363,20 @@ async fn build_pending(
             if r.label != current_month
                 && !incomplete
                 && csv.exists()
-                && std::fs::metadata(&csv).map(|m| m.len() > 1000).unwrap_or(false)
+                && std::fs::metadata(&csv)
+                    .map(|m| m.len() > 1000)
+                    .unwrap_or(false)
             {
                 continue;
             }
             pending.push(r);
         }
-        info!("batch_history ({} -> {}): {} pendientes", _sd, _ed, pending.len());
+        info!(
+            "batch_history ({} -> {}): {} pendientes",
+            _sd,
+            _ed,
+            pending.len()
+        );
     }
     Ok(pending)
 }
@@ -292,13 +400,21 @@ impl Transport {
             Transport::Chrome(s) => s.download(m, raw).await,
         }
     }
-    async fn download_day_split(&self, d: &MonthRange, raw: &std::path::Path) -> Result<std::path::PathBuf> {
+    async fn download_day_split(
+        &self,
+        d: &MonthRange,
+        raw: &std::path::Path,
+    ) -> Result<std::path::PathBuf> {
         match self {
             Transport::Http(s) => s.download_day_split(d, raw).await,
             Transport::Chrome(s) => s.download_day_split(d, raw).await,
         }
     }
-    async fn scrape_html(&self, m: &MonthRange, raw: &std::path::Path) -> Result<std::path::PathBuf> {
+    async fn scrape_html(
+        &self,
+        m: &MonthRange,
+        raw: &std::path::Path,
+    ) -> Result<std::path::PathBuf> {
         match self {
             Transport::Http(s) => s.scrape_html(m, raw).await,
             Transport::Chrome(s) => s.scrape_html(m, raw).await,
@@ -315,7 +431,9 @@ async fn create_transport() -> Result<Transport> {
             warn!("Login HTTP fallo ({e:#}) — fallback a Chrome");
             let cs = crate::browser::captor::CipsaSession::new()
                 .map_err(|e| anyhow!("No se pudo iniciar Chrome ni HTTP: {e:?}"))?;
-            cs.login().await.map_err(|e2| anyhow!("Login fallido (HTTP y Chrome): {e} / {e2}"))?;
+            cs.login()
+                .await
+                .map_err(|e2| anyhow!("Login fallido (HTTP y Chrome): {e} / {e2}"))?;
             Ok(Transport::Chrome(Box::new(cs)))
         }
     }
@@ -338,10 +456,16 @@ async fn process_month(
     // Modo derivado del ORIGEN real: un rango de un solo día borra solo ese
     // rango de fechas; un rango mensual borra todo el mes_ref. Derivarlo de
     // len(mes_ref) sería incorrecto (siempre tiene 7 caracteres).
-    let modo = if m.start == m.end { ModoInsert::Dia } else { ModoInsert::Mes };
+    let modo = if m.start == m.end {
+        ModoInsert::Dia
+    } else {
+        ModoInsert::Mes
+    };
     let pct = (idx as f32 / total as f32) * 0.85;
     let t_item = Instant::now();
-    let aborted = abort_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false)
+    let aborted = abort_flag
+        .map(|f| f.load(Ordering::Relaxed))
+        .unwrap_or(false)
         || CAPTURE_ABORT_GLOBAL.load(Ordering::Relaxed);
     if aborted {
         let mut s = shared.lock().unwrap();
@@ -351,9 +475,15 @@ async fn process_month(
     }
     {
         let mut s = shared.lock().unwrap();
-        s.set_phase(CapturePhase::Downloading, format!("Descargando {}...", m.label));
+        s.set_phase(
+            CapturePhase::Downloading,
+            format!("Descargando {}...", m.label),
+        );
         s.set_current(&m.label);
-        s.update_progress(pct, format!("[{}/{}] Descargando {}", idx + 1, total, m.label));
+        s.update_progress(
+            pct,
+            format!("[{}/{}] Descargando {}", idx + 1, total, m.label),
+        );
     }
     info!("=== {}/{}: {} ===", idx + 1, total, m.label);
     let is_enero = m.label.ends_with("-01");
@@ -388,18 +518,25 @@ async fn process_month(
                         let mut s = shared.lock().unwrap();
                         s.set_phase(CapturePhase::Parsing, format!("Parseando {}", m.label));
                         s.set_current(&m.label);
-                        s.update_progress(pct + 0.02, format!("[{}/{}] Parseando {}", idx + 1, total, m.label));
+                        s.update_progress(
+                            pct + 0.02,
+                            format!("[{}/{}] Parseando {}", idx + 1, total, m.label),
+                        );
                     }
                     if csv_path.exists() {
                         let pool = init_pool().await?;
-                        let ventas = parse_export_csv_with_cross(&csv_path, &pool).await
+                        let ventas = parse_export_csv_with_cross(&csv_path, &pool)
+                            .await
                             .context(format!("parseo fallido para {}", m.label))?;
                         let n = insert_with_retry(&pool, &ventas, modo, &m.label).await?;
                         info!("  Normalizado: {} filas -> {}", m.label, n);
                         {
                             let mut s = shared.lock().unwrap();
                             s.set_phase(CapturePhase::Parsing, format!("Insertadas {} filas", n));
-                            s.update_progress(pct + 0.03, format!("[{}/{}] {} filas insertadas", idx + 1, total, n));
+                            s.update_progress(
+                                pct + 0.03,
+                                format!("[{}/{}] {} filas insertadas", idx + 1, total, n),
+                            );
                         }
                     }
                     let _ = std::fs::remove_file(raw.join(format!("failed_{}.json", m.label)));
@@ -409,16 +546,24 @@ async fn process_month(
                 Err(e) => {
                     warn!("  fail {}: {}", attempt, e);
                     let es = format!("{e}");
-                    if es.contains("Timeout") || es.contains("timed out") || es.contains("deadline") {
+                    if es.contains("Timeout") || es.contains("timed out") || es.contains("deadline")
+                    {
                         warn!("  timeout detectado — probe rapido de 1 dia para confirmar");
                         let probe_label = format!("{}-probe", m.start.format("%Y-%m-%d"));
-                        let probe = MonthRange { start: m.start, end: m.start, label: probe_label };
+                        let probe = MonthRange {
+                            start: m.start,
+                            end: m.start,
+                            label: probe_label,
+                        };
                         let probe_res = tokio::time::timeout(
                             StdDuration::from_secs(120),
                             transport.download(&probe, raw),
-                        ).await;
-                        let _ = std::fs::remove_file(raw.join(format!("ventas_{}.xls", probe.label)));
-                        let _ = std::fs::remove_file(raw.join(format!("ventas_{}.csv", probe.label)));
+                        )
+                        .await;
+                        let _ =
+                            std::fs::remove_file(raw.join(format!("ventas_{}.xls", probe.label)));
+                        let _ =
+                            std::fs::remove_file(raw.join(format!("ventas_{}.csv", probe.label)));
                         let server_dead = matches!(probe_res, Ok(Err(_))) || probe_res.is_err();
                         if server_dead {
                             systemic = true;
@@ -446,28 +591,47 @@ async fn process_month(
             while cur0 <= m.end {
                 dias_tot += 1;
                 let f = raw.join(format!("ventas_{}.csv", cur0.format("%Y-%m-%d")));
-                if f.exists() && std::fs::metadata(&f).map(|mm| mm.len()>1000).unwrap_or(false) { dias_ok += 1; }
-                cur0 = cur0 + Duration::days(1);
+                if f.exists()
+                    && std::fs::metadata(&f)
+                        .map(|mm| mm.len() > 1000)
+                        .unwrap_or(false)
+                {
+                    dias_ok += 1;
+                }
+                cur0 += Duration::days(1);
             }
             if dias_tot > 0 && dias_ok == dias_tot {
-                info!("  {} todos los dailies presentes ({}/{}), merge directo", m.label, dias_ok, dias_tot);
+                info!(
+                    "  {} todos los dailies presentes ({}/{}), merge directo",
+                    m.label, dias_ok, dias_tot
+                );
                 let merged = raw.join(format!("ventas_{}.csv", m.label));
                 let mut parts0 = Vec::new();
                 let mut cur1 = m.start;
                 while cur1 <= m.end {
                     let f = raw.join(format!("ventas_{}.csv", cur1.format("%Y-%m-%d")));
-                    if f.exists() { parts0.push(f); }
-                    cur1 = cur1 + Duration::days(1);
+                    if f.exists() {
+                        parts0.push(f);
+                    }
+                    cur1 += Duration::days(1);
                 }
-                if merge_csvs(&parts0, &merged).is_ok() && merged.exists() && std::fs::metadata(&merged).map(|mm| mm.len()>1000).unwrap_or(false) {
+                if merge_csvs(&parts0, &merged).is_ok()
+                    && merged.exists()
+                    && std::fs::metadata(&merged)
+                        .map(|mm| mm.len() > 1000)
+                        .unwrap_or(false)
+                {
                     let pool = init_pool().await?;
                     match parse_export_csv_with_cross(&merged, &pool).await {
-                        Ok(ventas) => match insert_with_retry(&pool, &ventas, modo, &m.label).await {
+                        Ok(ventas) => match insert_with_retry(&pool, &ventas, modo, &m.label).await
+                        {
                             Ok(n) => {
                                 info!("  merge directo {} filas -> {}", m.label, n);
                                 recovered = true;
                                 ok.push(m.label.clone());
-                                let _ = std::fs::remove_file(raw.join(format!("failed_{}.json", m.label)));
+                                let _ = std::fs::remove_file(
+                                    raw.join(format!("failed_{}.json", m.label)),
+                                );
                             }
                             Err(e) => warn!("  merge directo insert fail: {}", e),
                         },
@@ -477,7 +641,11 @@ async fn process_month(
             }
         }
         if !recovered {
-            let parts_list: Vec<usize> = if is_enero { vec![4,6,10] } else { vec![2,4,6,10] };
+            let parts_list: Vec<usize> = if is_enero {
+                vec![4, 6, 10]
+            } else {
+                vec![2, 4, 6, 10]
+            };
             for parts in parts_list {
                 warn!("  {} fallo, probando {} partes", m.label, parts);
                 let chunks = split_month_n(m, parts);
@@ -490,7 +658,12 @@ async fn process_month(
                             Ok(xls_h) => {
                                 let csv_h = raw.join(format!("ventas_{}.csv", h.label));
                                 match crate::processor::xls::xls_to_csv(&xls_h, &csv_h) {
-                                    Ok(_) if csv_h.exists() && std::fs::metadata(&csv_h).map(|m| m.len() > 500).unwrap_or(false) => {
+                                    Ok(_)
+                                        if csv_h.exists()
+                                            && std::fs::metadata(&csv_h)
+                                                .map(|m| m.len() > 500)
+                                                .unwrap_or(false) =>
+                                    {
                                         h_ok = true;
                                         break;
                                     }
@@ -504,7 +677,11 @@ async fn process_month(
                             }
                         }
                     }
-                    if h_ok { ok_chunks += 1; } else { break; }
+                    if h_ok {
+                        ok_chunks += 1;
+                    } else {
+                        break;
+                    }
                     sleep(StdDuration::from_secs(1)).await;
                 }
                 if ok_chunks == chunks.len() {
@@ -512,40 +689,57 @@ async fn process_month(
                     let mut parts = Vec::new();
                     for h in &chunks {
                         let part_csv = raw.join(format!("ventas_{}.csv", h.label));
-                        if part_csv.exists() { parts.push(part_csv); }
+                        if part_csv.exists() {
+                            parts.push(part_csv);
+                        }
                     }
                     match merge_csvs(&parts, &merged) {
-                        Ok(n) => info!("  granular merge rust: {} filas -> {}", n, merged.display()),
+                        Ok(n) => {
+                            info!("  granular merge rust: {} filas -> {}", n, merged.display())
+                        }
                         Err(e) => warn!("  granular merge rust failed: {e:#}"),
                     }
-                    let merged_exists = merged.exists() && std::fs::metadata(&merged).map(|m| m.len() > 1000).unwrap_or(false);
+                    let merged_exists = merged.exists()
+                        && std::fs::metadata(&merged)
+                            .map(|m| m.len() > 1000)
+                            .unwrap_or(false);
                     if merged_exists {
                         match parse_export_csv_with_cross(&merged, &init_pool().await?).await {
-                            Ok(ventas) if !ventas.is_empty() => {
-                                match init_pool().await {
-                                    Ok(pool) => {
-                                        match insert_with_retry(&pool, &ventas, modo, &m.label).await {
-                                            Ok(n) => {
-                                                info!("  granular insert {} filas -> {}", m.label, n);
-                                                recovered = true;
-                                                info!("  granular {} partes OK {}", parts.len(), m.label);
-                                            },
-                                            Err(e) => warn!("  granular insert fail {}: {}", m.label, e),
+                            Ok(ventas) if !ventas.is_empty() => match init_pool().await {
+                                Ok(pool) => {
+                                    match insert_with_retry(&pool, &ventas, modo, &m.label).await {
+                                        Ok(n) => {
+                                            info!("  granular insert {} filas -> {}", m.label, n);
+                                            recovered = true;
+                                            info!(
+                                                "  granular {} partes OK {}",
+                                                parts.len(),
+                                                m.label
+                                            );
+                                        }
+                                        Err(e) => {
+                                            warn!("  granular insert fail {}: {}", m.label, e)
                                         }
                                     }
-                                    Err(e) => warn!("  pool fail: {}", e),
                                 }
-                            }
+                                Err(e) => warn!("  pool fail: {}", e),
+                            },
                             Ok(_) => warn!("  granular parse vacio {} (0 filas)", m.label),
                             Err(e) => warn!("  granular parse fail {}: {}", m.label, e),
                         }
                     } else {
-                        warn!("  granular {} merge no produjo CSV valido ({} bytes)", parts.len(), std::fs::metadata(&merged).map(|m| m.len()).unwrap_or(0));
+                        warn!(
+                            "  granular {} merge no produjo CSV valido ({} bytes)",
+                            parts.len(),
+                            std::fs::metadata(&merged).map(|m| m.len()).unwrap_or(0)
+                        );
                     }
                     if recovered {
                         let _ = std::fs::remove_file(raw.join(format!("failed_{}.json", m.label)));
                         break;
-                    } else { continue; }
+                    } else {
+                        continue;
+                    }
                 }
             }
         }
@@ -558,29 +752,52 @@ async fn process_month(
             while cur <= m.end {
                 day_total += 1;
                 let label = cur.format("%Y-%m-%d").to_string();
-                let day_range = MonthRange { start: cur, end: cur, label: label.clone() };
+                let day_range = MonthRange {
+                    start: cur,
+                    end: cur,
+                    label: label.clone(),
+                };
                 let day_csv = raw.join(format!("ventas_{}.csv", label));
                 let day_xls = raw.join(format!("ventas_{}.xls", label));
                 let mut d_ok = false;
-                if day_csv.exists() && std::fs::metadata(&day_csv).map(|m| m.len() > 1000).unwrap_or(false) {
+                if day_csv.exists()
+                    && std::fs::metadata(&day_csv)
+                        .map(|m| m.len() > 1000)
+                        .unwrap_or(false)
+                {
                     d_ok = true;
-                } else if day_xls.exists() && std::fs::metadata(&day_xls).map(|m| m.len() > 1000).unwrap_or(false) {
-                    if crate::processor::xls::xls_to_csv(&day_xls, &day_csv).is_ok() && day_csv.exists() && std::fs::metadata(&day_csv).map(|m| m.len() > 500).unwrap_or(false) {
+                } else if day_xls.exists()
+                    && std::fs::metadata(&day_xls)
+                        .map(|m| m.len() > 1000)
+                        .unwrap_or(false)
+                {
+                    if crate::processor::xls::xls_to_csv(&day_xls, &day_csv).is_ok()
+                        && day_csv.exists()
+                        && std::fs::metadata(&day_csv)
+                            .map(|m| m.len() > 500)
+                            .unwrap_or(false)
+                    {
                         d_ok = true;
                     }
                 } else {
                     for _ha in 1..=2 {
-                        if _ha == 2 { let _ = transport.login().await; }
+                        if _ha == 2 {
+                            let _ = transport.login().await;
+                        }
                         let res_d = transport.download(&day_range, raw).await;
-                        match res_d {
-                            Ok(xls_d) => {
-                                let csv_d = raw.join(format!("ventas_{}.csv", label));
-                                if crate::processor::xls::xls_to_csv(&xls_d, &csv_d).is_ok() && csv_d.exists() && std::fs::metadata(&csv_d).map(|m| m.len() > 500).unwrap_or(false) {
-                                    d_ok = true;
-                                    break;
-                                } else { warn!("  day {} xls_to_csv fallo", label); }
+                        if let Ok(xls_d) = res_d {
+                            let csv_d = raw.join(format!("ventas_{}.csv", label));
+                            if crate::processor::xls::xls_to_csv(&xls_d, &csv_d).is_ok()
+                                && csv_d.exists()
+                                && std::fs::metadata(&csv_d)
+                                    .map(|m| m.len() > 500)
+                                    .unwrap_or(false)
+                            {
+                                d_ok = true;
+                                break;
+                            } else {
+                                warn!("  day {} xls_to_csv fallo", label);
                             }
-                            Err(_) => {}
                         }
                         sleep(StdDuration::from_secs(2)).await;
                     }
@@ -588,7 +805,11 @@ async fn process_month(
                         warn!("  dia {} fail normal, probando split Art", label);
                         match transport.download_day_split(&day_range, raw).await {
                             Ok(_) => {
-                                if day_csv.exists() && std::fs::metadata(&day_csv).map(|m| m.len()>1000).unwrap_or(false) {
+                                if day_csv.exists()
+                                    && std::fs::metadata(&day_csv)
+                                        .map(|m| m.len() > 1000)
+                                        .unwrap_or(false)
+                                {
                                     d_ok = true;
                                     info!("  dia {} split Art OK", label);
                                 }
@@ -610,12 +831,18 @@ async fn process_month(
                         warn!("  {} dias seguidos sin exito — servidor caido", consec_fail);
                         {
                             let mut s = shared.lock().unwrap();
-                            s.update_progress(pct, format!("{}: servidor no responde tras {} días", m.label, consec_fail));
+                            s.update_progress(
+                                pct,
+                                format!(
+                                    "{}: servidor no responde tras {} días",
+                                    m.label, consec_fail
+                                ),
+                            );
                         }
                         break;
                     }
                 }
-                cur = cur + Duration::days(1);
+                cur += Duration::days(1);
                 sleep(StdDuration::from_secs(1)).await;
             }
             if day_ok == day_total && day_total > 0 {
@@ -624,11 +851,17 @@ async fn process_month(
                 let mut cur2 = m.start;
                 while cur2 <= m.end {
                     let f = raw.join(format!("ventas_{}.csv", cur2.format("%Y-%m-%d")));
-                    if f.exists() { parts2.push(f); }
-                    cur2 = cur2 + Duration::days(1);
+                    if f.exists() {
+                        parts2.push(f);
+                    }
+                    cur2 += Duration::days(1);
                 }
                 match merge_csvs(&parts2, &merged) {
-                    Ok(n) => info!("  day-a-day merge rust: {} filas -> {}", n, merged.display()),
+                    Ok(n) => info!(
+                        "  day-a-day merge rust: {} filas -> {}",
+                        n,
+                        merged.display()
+                    ),
                     Err(e) => warn!("  day-a-day merge rust failed: {e:#}"),
                 }
                 if merged.exists() {
@@ -638,7 +871,9 @@ async fn process_month(
                             match insert_with_retry(&pool, &ventas, modo, &m.label).await {
                                 Ok(n) => {
                                     info!("  dia-a-dia insert {} filas -> {}", m.label, n);
-                                    let _ = std::fs::remove_file(raw.join(format!("failed_{}.json", m.label)));
+                                    let _ = std::fs::remove_file(
+                                        raw.join(format!("failed_{}.json", m.label)),
+                                    );
                                     recovered = true;
                                     info!("  dia-a-dia OK {} ({}/{})", m.label, day_ok, day_total);
                                 }
@@ -652,22 +887,101 @@ async fn process_month(
                     }
                 }
             } else {
-                let mut faltantes: Vec<String> = Vec::new();
+                let mut faltantes: Vec<NaiveDate> = Vec::new();
                 let mut cur_missing = m.start;
                 while cur_missing <= m.end {
                     let f = raw.join(format!("ventas_{}.csv", cur_missing.format("%Y-%m-%d")));
-                    if !(f.exists() && std::fs::metadata(&f).map(|mm| mm.len() > 1000).unwrap_or(false)) {
-                        faltantes.push(cur_missing.format("%Y-%m-%d").to_string());
+                    if !(f.exists()
+                        && std::fs::metadata(&f)
+                            .map(|mm| mm.len() > 1000)
+                            .unwrap_or(false))
+                    {
+                        faltantes.push(cur_missing);
                     }
                     cur_missing += Duration::days(1);
                 }
-                warn!("  {} incompleto ({}/{} dias); no se inserta", m.label, day_ok, day_total);
-                let fail_path = raw.join(format!("failed_{}.json", m.label));
-                let _ = std::fs::write(&fail_path, serde_json::to_string(&faltantes).unwrap_or_default());
-                let _ = std::fs::remove_file(raw.join(format!("ventas_{}.csv", m.label)));
+
+                // Opción 1 conservadora: si faltan días pero son solo fines de semana
+                // contiguos al final del mes y hay al menos un día capturado, no se
+                // inventan datos ni se escriben días como fallidos; se acepta el mes
+                // como completo y se insertan solo los días reales existentes.
+                let faltan_solo_fin_de_semana_cola =
+                    day_ok > 0 && tail_non_working_days(&faltantes, m.end);
+
+                if faltan_solo_fin_de_semana_cola {
+                    let dias: Vec<String> = faltantes
+                        .iter()
+                        .map(|d| d.format("%Y-%m-%d").to_string())
+                        .collect();
+                    warn!("  {} días faltantes son fines de semana al cierre del mes ({:?}); mes aceptado como completo, sin inventar datos", m.label, dias);
+                    let mut parts2 = Vec::new();
+                    let mut cur2 = m.start;
+                    while cur2 <= m.end {
+                        let f = raw.join(format!("ventas_{}.csv", cur2.format("%Y-%m-%d")));
+                        if f.exists() {
+                            parts2.push(f);
+                        }
+                        cur2 += Duration::days(1);
+                    }
+                    let merged = raw.join(format!("ventas_{}.csv", m.label));
+                    match merge_csvs(&parts2, &merged) {
+                        Ok(n) => info!(
+                            "  day-a-day merge (fds cola) rust: {} filas -> {}",
+                            n,
+                            merged.display()
+                        ),
+                        Err(e) => warn!("  day-a-day merge (fds cola) rust failed: {e:#}"),
+                    }
+                    if merged.exists() {
+                        let pool = init_pool().await?;
+                        match parse_export_csv_with_cross(&merged, &pool).await {
+                            Ok(ventas) => {
+                                match insert_with_retry(&pool, &ventas, modo, &m.label).await {
+                                    Ok(n) => {
+                                        info!(
+                                            "  dia-a-dia insert (fds cola) {} filas -> {}",
+                                            m.label, n
+                                        );
+                                        let _ = std::fs::remove_file(
+                                            raw.join(format!("failed_{}.json", m.label)),
+                                        );
+                                        recovered = true;
+                                        info!(
+                                            "  dia-a-dia OK (fds cola) {} ({}/{})",
+                                            m.label, day_ok, day_total
+                                        );
+                                    }
+                                    Err(e) => warn!(
+                                        "  dia-a-dia insert fail (fds cola) {}: {}",
+                                        m.label, e
+                                    ),
+                                }
+                            }
+                            Err(e) => warn!("  dia-a-dia parse fail (fds cola) {}: {}", m.label, e),
+                        }
+                    }
+                } else {
+                    let faltantes_str: Vec<String> = faltantes
+                        .iter()
+                        .map(|d| d.format("%Y-%m-%d").to_string())
+                        .collect();
+                    warn!(
+                        "  {} incompleto ({}/{} dias); no se inserta",
+                        m.label, day_ok, day_total
+                    );
+                    let fail_path = raw.join(format!("failed_{}.json", m.label));
+                    let _ = std::fs::write(
+                        &fail_path,
+                        serde_json::to_string(&faltantes_str).unwrap_or_default(),
+                    );
+                    let _ = std::fs::remove_file(raw.join(format!("ventas_{}.csv", m.label)));
+                }
             }
             if !recovered {
-                warn!("  {} dia-a-dia incompleto, probando fallback HTML L0", m.label);
+                warn!(
+                    "  {} dia-a-dia incompleto, probando fallback HTML L0",
+                    m.label
+                );
                 match transport.scrape_html(m, raw).await {
                     Ok(_xls) => {
                         let csv = raw.join(format!("ventas_{}.csv", m.label));
@@ -676,7 +990,16 @@ async fn process_month(
                             match parse_export_csv_with_cross(&csv, &pool).await {
                                 Ok(ventas) if !ventas.is_empty() => {
                                     match insert_with_retry(&pool, &ventas, modo, &m.label).await {
-                                        Ok(n) => { info!("  HTML fallback insert {} filas -> {}", m.label, n); recovered = true; let _ = std::fs::remove_file(raw.join(format!("failed_{}.json", m.label))); },
+                                        Ok(n) => {
+                                            info!(
+                                                "  HTML fallback insert {} filas -> {}",
+                                                m.label, n
+                                            );
+                                            recovered = true;
+                                            let _ = std::fs::remove_file(
+                                                raw.join(format!("failed_{}.json", m.label)),
+                                            );
+                                        }
                                         Err(e) => warn!("  HTML insert fail: {}", e),
                                     }
                                 }
@@ -696,17 +1019,28 @@ async fn process_month(
             let mut cur3 = m.start;
             while cur3 <= m.end {
                 let f = raw.join(format!("ventas_{}.csv", cur3.format("%Y-%m-%d")));
-                if !(f.exists() && std::fs::metadata(&f).map(|mm| mm.len()>1000).unwrap_or(false)) {
+                if !(f.exists()
+                    && std::fs::metadata(&f)
+                        .map(|mm| mm.len() > 1000)
+                        .unwrap_or(false))
+                {
                     faltantes.push(cur3.format("%Y-%m-%d").to_string());
                 }
-                cur3 = cur3 + Duration::days(1);
+                cur3 += Duration::days(1);
             }
             if !faltantes.is_empty() {
                 let fail_path = raw.join(format!("failed_{}.json", m.label));
-                let _ = std::fs::write(&fail_path, serde_json::to_string(&faltantes).unwrap_or_default());
+                let _ = std::fs::write(
+                    &fail_path,
+                    serde_json::to_string(&faltantes).unwrap_or_default(),
+                );
                 warn!("  {} fail total — dias faltantes: {:?}", m.label, faltantes);
             }
-            let detail = if faltantes.is_empty() { "3 intentos + granular 2/4/6/10/dia fallo".to_string() } else { format!("faltan dias {} — sube XLS manual", faltantes.join(",")) };
+            let detail = if faltantes.is_empty() {
+                "3 intentos + granular 2/4/6/10/dia fallo".to_string()
+            } else {
+                format!("faltan dias {} — sube XLS manual", faltantes.join(","))
+            };
             fail.push((m.label.clone(), detail));
         }
     } else {
@@ -725,13 +1059,23 @@ async fn process_month(
         let eta_s = eta % 60;
         let base_msg = s.message.clone();
         let prefix = base_msg.split(" — ").next().unwrap_or(&base_msg);
-        s.update_progress(pct, format!("[{}/{}] {} — quedan ~{}m{}s", done_count, total, prefix, eta_m, eta_s));
+        s.update_progress(
+            pct,
+            format!(
+                "[{}/{}] {} — quedan ~{}m{}s",
+                done_count, total, prefix, eta_m, eta_s
+            ),
+        );
     }
 
     // Pacing: cada worker mantiene su propio pacing (server rate-limit)
     if idx + 1 < total {
         let item_secs = t_item.elapsed().as_secs();
-        let extra = if item_secs > 60 { (item_secs / 8).min(30) } else { 0 };
+        let extra = if item_secs > 60 {
+            (item_secs / 8).min(30)
+        } else {
+            0
+        };
         let wait = SLEEP_BETWEEN_MONTHS + extra;
         if extra > 0 {
             info!("  pacing: mes tardo {item_secs}s -> pausa extendida {wait}s (base {} + extra {extra})", SLEEP_BETWEEN_MONTHS);
@@ -789,12 +1133,16 @@ pub async fn run_batch_history(
         let s_d: NaiveDate = if _sd.is_empty() || _sd.contains("--") {
             NaiveDate::from_ymd_opt(2021, 1, 1).unwrap()
         } else {
-            NaiveDate::parse_from_str(_sd, "%Y-%m-%d").ok().unwrap_or(NaiveDate::from_ymd_opt(2021, 1, 1).unwrap())
+            NaiveDate::parse_from_str(_sd, "%Y-%m-%d")
+                .ok()
+                .unwrap_or(NaiveDate::from_ymd_opt(2021, 1, 1).unwrap())
         };
         let e_d: NaiveDate = if _ed.is_empty() || _ed.contains("--") {
             chrono::Local::now().naive_local().date()
         } else {
-            NaiveDate::parse_from_str(_ed, "%Y-%m-%d").ok().unwrap_or(chrono::Local::now().naive_local().date())
+            NaiveDate::parse_from_str(_ed, "%Y-%m-%d")
+                .ok()
+                .unwrap_or(chrono::Local::now().naive_local().date())
         };
         if s_d > e_d {
             let mut s = shared.lock().unwrap();
@@ -824,7 +1172,9 @@ pub async fn run_batch_history(
 
     {
         let mut s = shared.lock().unwrap();
-        s.set_start(&format!("Captura iniciada — {total_estimated} item(s) estimado(s)"));
+        s.set_start(&format!(
+            "Captura iniciada — {total_estimated} item(s) estimado(s)"
+        ));
     }
 
     let progress_handle = spawn_progress_writer(shared.clone()).await;
@@ -858,7 +1208,10 @@ pub async fn run_batch_history(
         let mut session = create_transport().await?;
         for (idx, m) in pending.iter().enumerate() {
             let pct = (idx as f32 / total as f32) * 0.85;
-            let aborted = abort_flag.as_ref().map(|f| f.load(Ordering::Relaxed)).unwrap_or(false)
+            let aborted = abort_flag
+                .as_ref()
+                .map(|f| f.load(Ordering::Relaxed))
+                .unwrap_or(false)
                 || CAPTURE_ABORT_GLOBAL.load(Ordering::Relaxed);
             if aborted {
                 let mut s = shared.lock().unwrap();
@@ -878,9 +1231,18 @@ pub async fn run_batch_history(
             // fallbacks (merge diario / granular / por dia / HTML), parse+insert,
             // ETA y pacing inter-mes.
             let sys = process_month(
-                &mut session, m, &raw, &shared, idx, total, &start_instant,
-                abort_flag.as_ref(), &mut ok, &mut fail,
-            ).await?;
+                &mut session,
+                m,
+                &raw,
+                &shared,
+                idx,
+                total,
+                &start_instant,
+                abort_flag.as_ref(),
+                &mut ok,
+                &mut fail,
+            )
+            .await?;
             if sys {
                 // process_month retorna systemic sin registrar en `fail` (igual
                 // que la ruta concurrente). Aqui se conserva el registro que
@@ -916,13 +1278,18 @@ pub async fn run_batch_history(
         // Ruta concurrente: N workers con sesiones independientes
         info!("Iniciando captura concurrente con {} workers", num_workers);
         // Clonar meses en blobs independientes para que los spawns tengan 'static
-        let chunk_owned: Vec<Vec<MonthRange>> = pending.chunks((total + num_workers - 1) / num_workers)
+        let chunk_owned: Vec<Vec<MonthRange>> = pending
+            .chunks(total.div_ceil(num_workers))
             .map(|c| c.to_vec())
             .collect();
         let n_chunks = chunk_owned.len();
-        let mut handles: Vec<tokio::task::JoinHandle<Result<(Vec<String>, Vec<(String, String)>)>>> = Vec::with_capacity(num_workers);
+        let mut handles: Vec<
+            tokio::task::JoinHandle<Result<(Vec<String>, Vec<(String, String)>)>>,
+        > = Vec::with_capacity(num_workers);
         for (wi, chunk) in chunk_owned.iter().enumerate() {
-            if chunk.is_empty() { continue; }
+            if chunk.is_empty() {
+                continue;
+            }
             let shared_w = shared.clone();
             let abort_w = abort_flag.clone();
             let raw_w = raw.clone();
@@ -944,9 +1311,19 @@ pub async fn run_batch_history(
                 for (li, m) in chunk_clone.iter().enumerate() {
                     let g_idx = wi * n_c + li;
                     let sys = match process_month(
-                        &mut transport, m, &raw_w, &shared_w, g_idx, total_w, &w_start, abort_w.as_ref(),
-                        &mut w_ok, &mut w_fail,
-                    ).await {
+                        &mut transport,
+                        m,
+                        &raw_w,
+                        &shared_w,
+                        g_idx,
+                        total_w,
+                        &w_start,
+                        abort_w.as_ref(),
+                        &mut w_ok,
+                        &mut w_fail,
+                    )
+                    .await
+                    {
                         Ok(s) => s,
                         Err(e) => {
                             warn!("Worker {} mes {} error: {e}", wi, m.label);
@@ -966,7 +1343,12 @@ pub async fn run_batch_history(
                     }
                     // Refresh sesion cada 6 meses por worker
                     if li > 0 && li % 6 == 0 {
-                        info!("  worker {} refresh sesion (mes {} de {})", wi, li + 1, chunk_clone.len());
+                        info!(
+                            "  worker {} refresh sesion (mes {} de {})",
+                            wi,
+                            li + 1,
+                            chunk_clone.len()
+                        );
                         let _ = transport.login().await;
                     }
                 }
@@ -987,7 +1369,6 @@ pub async fn run_batch_history(
         }
     }
 
-
     let elapsed = start_instant.elapsed();
     let elapsed_min = elapsed.as_secs() / 60;
     let elapsed_sec = elapsed.as_secs() % 60;
@@ -1007,24 +1388,50 @@ pub async fn run_batch_history(
     // Finalizacion — incluir dias faltantes en el mensaje para que UI no solo diga "fail"
     {
         let mut s = shared.lock().unwrap();
-        s.set_phase(CapturePhase::Done, format!("Completado en {:02}:{:02}", elapsed_min, elapsed_sec));
-        let base = format!("Listo — {}/{} ok, {}/{} fail", ok.len(), total, fail.len(), total);
-        let detail = if fail.is_empty() { String::new() } else {
+        s.set_phase(
+            CapturePhase::Done,
+            format!("Completado en {:02}:{:02}", elapsed_min, elapsed_sec),
+        );
+        let base = format!(
+            "Listo — {}/{} ok, {}/{} fail",
+            ok.len(),
+            total,
+            fail.len(),
+            total
+        );
+        let detail = if fail.is_empty() {
+            String::new()
+        } else {
             let mut d = String::new();
             for (mes, det) in fail.iter().take(2) {
-                if !d.is_empty() { d.push_str("; "); }
+                if !d.is_empty() {
+                    d.push_str("; ");
+                }
                 d.push_str(&format!("{}: {}", mes, det));
             }
-            if fail.len()>2 { d.push_str(" ..."); }
+            if fail.len() > 2 {
+                d.push_str(" ...");
+            }
             d
         };
-        let msg = if detail.is_empty() { base } else { format!("{} — {}", base, detail) };
+        let msg = if detail.is_empty() {
+            base
+        } else {
+            format!("{} — {}", base, detail)
+        };
         s.update_progress(1.0, msg);
         s.set_current("");
     }
 
-    info!("DONE {}/{} ok, {}/{} fail (elapsed {:02}:{:02})",
-        ok.len(), total, fail.len(), total, elapsed_min, elapsed_sec);
+    info!(
+        "DONE {}/{} ok, {}/{} fail (elapsed {:02}:{:02})",
+        ok.len(),
+        total,
+        fail.len(),
+        total,
+        elapsed_min,
+        elapsed_sec
+    );
 
     // Reporte de alertas estructuradas
     {
@@ -1035,7 +1442,11 @@ pub async fn run_batch_history(
             } else if motivo.contains("timeout") || motivo.contains("servidor") {
                 alerts.critical(mes, motivo, "Verificar intranet y reintentar con recapture");
             } else {
-                alerts.critical(mes, motivo, "Revisar CSV manualmente y re-importar con importxls");
+                alerts.critical(
+                    mes,
+                    motivo,
+                    "Revisar CSV manualmente y re-importar con importxls",
+                );
             }
         }
         alerts.report();
@@ -1062,8 +1473,11 @@ fn gen_month_range(sy: i32, sm: u32, ey: i32, em: u32, e_d: NaiveDate) -> Vec<Mo
             label: format!("{}-{:02}", y, m),
         });
         if m == 12 {
-            if y == ey { break; }
-            y += 1; m = 1;
+            if y == ey {
+                break;
+            }
+            y += 1;
+            m = 1;
         } else if y == ey && m == em {
             break;
         } else {

@@ -26,7 +26,10 @@ fn parse_f64(s: &str, is_quantity: bool) -> f64 {
         return (v * 10_000.0).round() / 10_000.0;
     }
     if s.contains('.') && s.contains(',') {
-        s.replace('.', "").replace(',', ".").parse::<f64>().unwrap_or(0.0)
+        s.replace('.', "")
+            .replace(',', ".")
+            .parse::<f64>()
+            .unwrap_or(0.0)
     } else if s.contains(',') {
         if let Some(pos) = s.find(',') {
             let decimals = s.len() - pos - 1;
@@ -40,7 +43,7 @@ fn parse_f64(s: &str, is_quantity: bool) -> f64 {
         }
     } else if s.contains('.') {
         if let Some(pos) = s.find('.') {
-            let after = &s[pos+1..];
+            let after = &s[pos + 1..];
             if after.len() == 3 && after == "000" {
                 s.replace('.', "").parse::<f64>().unwrap_or(0.0)
             } else {
@@ -286,7 +289,12 @@ pub fn parse_export_csv(path: &Path) -> Result<(Vec<Venta>, QualityStats)> {
     let c_fv = col("FECHA_VENC");
 
     let required = [
-        "ID_ARTICULO", "ID_CLIENTE", "FECHA_ORIG", "TPO_DOC", "SERIE_DOC", "NRO_DOC",
+        "ID_ARTICULO",
+        "ID_CLIENTE",
+        "FECHA_ORIG",
+        "TPO_DOC",
+        "SERIE_DOC",
+        "NRO_DOC",
     ];
     let missing: Vec<&str> = required
         .iter()
@@ -330,13 +338,21 @@ pub fn parse_export_csv(path: &Path) -> Result<(Vec<Venta>, QualityStats)> {
 
         // Base del precio unitario: preferir cantidad real; si es 0 (ajuste de valor/descuento),
         // usar CANTIDAD FAE (base sobre la que se aplico el descuento).
-        let base_qty = if cantidad != 0.0 { cantidad } else { cantidad_fae };
-        let precio_raw = if base_qty != 0.0 { soles / base_qty } else { 0.0 };
+        let base_qty = if cantidad != 0.0 {
+            cantidad
+        } else {
+            cantidad_fae
+        };
+        let precio_raw = if base_qty != 0.0 {
+            soles / base_qty
+        } else {
+            0.0
+        };
         let precio_unitario = (precio_raw * 100_000.0).round() / 100_000.0;
 
         // MES_REF, ANHO, MES derivados de fecha_orig (NO del nombre del archivo).
         let mes_ref = fecha_orig.format("%Y-%m").to_string();
-        let anho = fecha_orig.year() as i32;
+        let anho = fecha_orig.year();
         let mes = fecha_orig.month() as i32;
 
         // ID_PEDIDO normalizado: espacios -> guion_bajo
@@ -379,11 +395,27 @@ pub fn parse_export_csv(path: &Path) -> Result<(Vec<Venta>, QualityStats)> {
             fecha_orig,
             fecha_ref: {
                 let s = g(c_fr);
-                if s.is_empty() { None } else { Some(parse_date(&s).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or(s)) }
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(
+                        parse_date(&s)
+                            .map(|d| d.format("%Y-%m-%d").to_string())
+                            .unwrap_or(s),
+                    )
+                }
             },
             fecha_venc: {
                 let s = g(c_fv);
-                if s.is_empty() { None } else { Some(parse_date(&s).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or(s)) }
+                if s.is_empty() {
+                    None
+                } else {
+                    Some(
+                        parse_date(&s)
+                            .map(|d| d.format("%Y-%m-%d").to_string())
+                            .unwrap_or(s),
+                    )
+                }
             },
             cod_sucursal: g(c_cs),
             nom_sucursal: g(c_ns),
@@ -394,7 +426,11 @@ pub fn parse_export_csv(path: &Path) -> Result<(Vec<Venta>, QualityStats)> {
             nom_vendedor: g(c_nv),
             id_pedido,
             ord_compra: g(c_oc),
-            file_source: path.file_name().unwrap_or_default().to_string_lossy().to_string(),
+            file_source: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string(),
             mes_ref,
             tipo_operacion: String::new(),
             factura_ref_serie: String::new(),
@@ -410,7 +446,9 @@ pub fn parse_export_csv(path: &Path) -> Result<(Vec<Venta>, QualityStats)> {
                 if s.is_empty() {
                     String::new()
                 } else {
-                    parse_date(&s).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or(s)
+                    parse_date(&s)
+                        .map(|d| d.format("%Y-%m-%d").to_string())
+                        .unwrap_or(s)
                 }
             },
             id_guia: g(c_ug),
@@ -424,7 +462,8 @@ pub fn parse_export_csv(path: &Path) -> Result<(Vec<Venta>, QualityStats)> {
         }
     }
 
-    stats.total_rows = raw_rows.len() as u64 + stats.invalid_dates + stats.future_dates + stats.empty_ids;
+    stats.total_rows =
+        raw_rows.len() as u64 + stats.invalid_dates + stats.future_dates + stats.empty_ids;
     info!(
         "Parseado: {} filas validas, {} invalidas ({} fechas, {} futuras, {} sin ID)",
         raw_rows.len(),
@@ -437,7 +476,10 @@ pub fn parse_export_csv(path: &Path) -> Result<(Vec<Venta>, QualityStats)> {
 }
 
 /// Wrapper async para compatibilidad con el pipeline existente.
-pub async fn parse_export_csv_with_cross(path: &Path, _pool: &sqlx::SqlitePool) -> Result<Vec<Venta>> {
+pub async fn parse_export_csv_with_cross(
+    path: &Path,
+    _pool: &sqlx::SqlitePool,
+) -> Result<Vec<Venta>> {
     let (rows, _) = parse_export_csv(path)?;
     Ok(rows)
 }

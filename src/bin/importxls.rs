@@ -33,7 +33,10 @@ async fn main() -> Result<()> {
     // Gate de integridad: SKU guardado como numero (perdida de cero inicial).
     if let Ok(insp) = g360_db_ventas::processor::xls::inspect_sku_column(&xls) {
         if insp.has_numeric_sku() {
-            error!("Columna SKU numerica ({} filas): re-exporta el XLS sin re-guardarlo en Excel.", insp.numeric_cells);
+            error!(
+                "Columna SKU numerica ({} filas): re-exporta el XLS sin re-guardarlo en Excel.",
+                insp.numeric_cells
+            );
             std::process::exit(1);
         }
     }
@@ -52,10 +55,14 @@ async fn main() -> Result<()> {
         error!("Parse devolvio 0 filas (¿reporte Estadistica11?)");
         std::process::exit(1);
     }
-    info!("parse: {} filas ({} invalidas: {} fechas, {} futuras, {} sin ID)",
+    info!(
+        "parse: {} filas ({} invalidas: {} fechas, {} futuras, {} sin ID)",
         ventas.len(),
         stats.invalid_dates + stats.future_dates + stats.empty_ids,
-        stats.invalid_dates, stats.future_dates, stats.empty_ids);
+        stats.invalid_dates,
+        stats.future_dates,
+        stats.empty_ids
+    );
 
     let pool = g360_db_ventas::db::writer::init_pool().await?;
     let before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ventas WHERE mes_ref = ?")
@@ -63,7 +70,15 @@ async fn main() -> Result<()> {
         .fetch_one(&pool)
         .await
         .unwrap_or(0);
-    let n = g360_db_ventas::db::writer::insert_ventas(&pool, &ventas, g360_db_ventas::db::writer::ModoInsert::Mes, true).await?;
+    let ts = g360_db_ventas::db::writer::stamp_capturado_en(); // estampa del lote (mes importado)
+    let n = g360_db_ventas::db::writer::insert_ventas(
+        &pool,
+        &ventas,
+        g360_db_ventas::db::writer::ModoInsert::Mes,
+        true,
+        &ts,
+    )
+    .await?;
     let after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM ventas WHERE mes_ref = ?")
         .bind(&month)
         .fetch_one(&pool)

@@ -1,6 +1,6 @@
 use anyhow::Result;
-use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 use std::env;
+use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -34,7 +34,10 @@ async fn main() -> Result<()> {
             }
         }
         _ => {
-            println!("g360-db-ventas v{} - Motor de ventas CIPSA", env!("CARGO_PKG_VERSION"));
+            println!(
+                "g360-db-ventas v{} - Motor de ventas CIPSA",
+                env!("CARGO_PKG_VERSION")
+            );
             println!();
             println!("Comandos:");
             println!("  status       # Estado de la BD local (récords + versión de contrato)");

@@ -20,10 +20,18 @@ async fn main() -> Result<()> {
     match g360_db_ventas::processor::uploader::reconcile_supabase(&pool, retention, &None).await {
         Ok(res) => {
             info!(
-                "Reconciliacion OK: {} meses sincronizados, {} fallidos, {} filas subidas, {} purgadas{} (retencion {} dias)",
-                res.months_synced, res.months_failed, res.rows_uploaded, res.rows_purged,
-                if res.stopped_early { " [cortado; se reanuda luego]" } else { "" },
-                retention
+                "Reconciliacion OK: {} meses sincronizados, {} fallidos, {} filas subidas, {} purgadas{} (retencion {} dias){}",
+                res.months_synced,
+                res.months_failed,
+                res.rows_uploaded,
+                res.rows_purged,
+                if res.stopped_early {
+                    " [cortado; se reanuda luego]"
+                } else {
+                    ""
+                },
+                retention,
+                res.retention_degraded_suffix()
             );
         }
         Err(e) => error!("Reconciliacion fail: {}", e),

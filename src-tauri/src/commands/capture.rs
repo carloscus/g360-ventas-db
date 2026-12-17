@@ -142,7 +142,7 @@ pub async fn sync_smart(sync_supabase: Option<bool>) -> Result<CaptureStatus, St
                 invalidate_dashboard_caches();
                 let mut st = shared_bg.lock().unwrap();
                 let msg = format!(
-                    "Sync incremental: {} meses OK, {} fallidos, {} filas subidas{}",
+                    "Sync incremental: {} meses OK, {} fallidos, {} filas subidas{}{}",
                     res.months_synced,
                     res.months_failed,
                     res.rows_uploaded,
@@ -150,7 +150,8 @@ pub async fn sync_smart(sync_supabase: Option<bool>) -> Result<CaptureStatus, St
                         " (cortado; se reanuda luego)"
                     } else {
                         ""
-                    }
+                    },
+                    res.retention_degraded_suffix()
                 );
                 st.set_phase(CapturePhase::Done, &msg);
                 st.update_progress(1.0, &msg);

@@ -105,9 +105,10 @@ async fn run_auto_sync_and_exit() -> ! {
             {
                 Ok(res) => {
                     println!(
-                        "✓ Reconciliación: {} meses sincronizados, {} fallidos, {} filas subidas, {} purgadas{}",
+                        "✓ Reconciliación: {} meses sincronizados, {} fallidos, {} filas subidas, {} purgadas{}{}",
                         res.months_synced, res.months_failed, res.rows_uploaded, res.rows_purged,
-                        if res.stopped_early { " (cortado; se reanuda luego)" } else { "" }
+                        if res.stopped_early { " (cortado; se reanuda luego)" } else { "" },
+                        res.retention_degraded_suffix()
                     );
                     // Calcular checksums
                     println!("Paso 4: Calculando checksums...");
