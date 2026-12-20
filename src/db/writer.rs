@@ -124,6 +124,10 @@ pub async fn init_pool() -> Result<SqlitePool> {
 
     // Migraciones de reparacion de datos
     // 1. Repoblar precio_unitario donde sea NULL
+    // TODO(Q-014c): L127 recalcula precio_unitario = soles / cantidad SIN
+    // redondeo (deberia aplicar redondeo canon a 5 dec, precio_unitario).
+    // L128 usa ROUND(..., 4) pero el canon de redondeo es 5 decimales.
+    // No tocar el SQL aqui: Q-014c revisara la reparacion de precio_unitario.
     sqlx::query("UPDATE ventas SET precio_unitario = CASE WHEN cantidad != 0 THEN soles / cantidad ELSE 0 END WHERE precio_unitario IS NULL").execute(&pool).await?;
     sqlx::query("UPDATE ventas SET precio_unitario = ROUND(soles / cantidad_fae, 4) WHERE cantidad = 0 AND cantidad_fae != 0 AND precio_unitario = 0").execute(&pool).await?;
 

@@ -38,6 +38,22 @@ pub const CONTRACTO_VERSION: i64 = 4;
 /// hace que el gate de init_pool() ejecute las reparaciones una sola vez más.
 pub const NORMALIZACION_VERSION: i64 = 2;
 
+// ---------------------------------------------------------------
+// Nota Q-014b (alinear redondeo al canon projects/CONTRATO.md §Redondeo):
+//
+// (a) NO se bumpea ninguna version: Q-014b es alineacion al contrato EXISTENTE
+//     §Redondeo (ROUND_HALF_UP away from zero sobre Decimal(str(x))), solo
+//     ajusta valores edge de soles/dolares/precio_unitario en el parser. No
+//     hay cambio de estructura/columnas, por lo que la nota de L29-31
+//     ("bump por cambio semantico de columna existente") no aplica.
+// (b) Un bump de NORMALIZACION_VERSION dispararia solo la reparacion legacy
+//     full-scan (writer.rs L155, ~2 min) sin beneficio: no existe reparacion
+//     de redondeo y filas historicas conservan el redondeo viejo.
+// (c) SIN migracion: coexistencia intra-mes (capture_daily puede mezclar
+//     viejo/nuevo en el mismo mes_ref); drift esperado de centavos en ties
+//     por ruido binario.
+// ---------------------------------------------------------------
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Tabla principal: ventas (normalizada, con CHECKs para historial extensivo)
 // ─────────────────────────────────────────────────────────────────────────────

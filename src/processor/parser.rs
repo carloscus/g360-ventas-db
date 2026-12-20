@@ -8,6 +8,8 @@ use chrono::Datelike;
 use std::path::Path;
 use tracing::info;
 
+use super::redondeo::{redondear, REDONDEAR_PRECIO, REDONDEAR_SOLES};
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Helpers de parsing
 // ─────────────────────────────────────────────────────────────────────────────
@@ -324,15 +326,15 @@ pub fn parse_export_csv(path: &Path) -> Result<(Vec<Venta>, QualityStats)> {
         let cantidad = parse_f64_ctx(&g(c_qt), "CANTIDAD");
         let cantidad_fae = parse_f64_ctx(&g(c_fae), "CANTIDAD FAE");
         let soles_raw = parse_f64_ctx(&g(c_sl), "SOLES");
-        let soles = (soles_raw * 100.0).round() / 100.0;
+        let soles = redondear(soles_raw, REDONDEAR_SOLES).map_err(|e| anyhow!("SOLES: {e}"))?;
         let dolares_raw = parse_f64_ctx(&g(c_do), "DOLARES");
-        let dolares = (dolares_raw * 100.0).round() / 100.0;
+        let dolares = redondear(dolares_raw, REDONDEAR_SOLES).map_err(|e| anyhow!("DOLARES: {e}"))?;
 
         // Base del precio unitario: preferir cantidad real; si es 0 (ajuste de valor/descuento),
         // usar CANTIDAD FAE (base sobre la que se aplico el descuento).
         let base_qty = if cantidad != 0.0 { cantidad } else { cantidad_fae };
         let precio_raw = if base_qty != 0.0 { soles / base_qty } else { 0.0 };
-        let precio_unitario = (precio_raw * 100_000.0).round() / 100_000.0;
+        let precio_unitario = redondear(precio_raw, REDONDEAR_PRECIO).map_err(|e| anyhow!("PRECIO_UNITARIO: {e}"))?;
 
         // MES_REF, ANHO, MES derivados de fecha_orig (NO del nombre del archivo).
         let mes_ref = fecha_orig.format("%Y-%m").to_string();
